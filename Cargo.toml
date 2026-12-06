@@ -1,5 +1,5 @@
 [package]
-name = "scim-k8s-proxy"
+name = "kiny"
 version = "0.1.0"
 edition = "2021"
 description = "Ultra-light SCIM 2.0 server + Kubernetes impersonation proxy"

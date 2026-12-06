@@ -115,8 +115,7 @@ impl Config {
             oidc_username_claim: var("OIDC_USERNAME_CLAIM").unwrap_or_else(|| "email".into()),
             oidc_ca_path: var("OIDC_CA_PATH"),
             state_namespace: required("STATE_SECRET_NAMESPACE")?,
-            state_secret_name: var("STATE_SECRET_NAME")
-                .unwrap_or_else(|| "scim-proxy-state".into()),
+            state_secret_name: var("STATE_SECRET_NAME").unwrap_or_else(|| "kiny-state".into()),
             k8s_api_url: k8s_api_url.trim_end_matches('/').to_owned(),
             sa_token_path: var("SA_TOKEN_PATH").unwrap_or_else(|| format!("{SA_DIR}/token")),
             sa_ca_path: var("SA_CA_PATH").unwrap_or_else(|| format!("{SA_DIR}/ca.crt")),

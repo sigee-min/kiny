@@ -87,7 +87,7 @@ Point the cluster's `server` at the kiny proxy Service and set `certificate-auth
 | `OIDC_USERNAME_CLAIM` | | `email` | JWT claim matched against SCIM `userName` |
 | `OIDC_CA_PATH` | | system roots | CA bundle for an IdP with a private CA |
 | `STATE_SECRET_NAMESPACE` | yes | – | Namespace of the state Secret |
-| `STATE_SECRET_NAME` | | `scim-proxy-state` | Name of the state Secret |
+| `STATE_SECRET_NAME` | | `kiny-state` | Name of the state Secret |
 | `PROXY_LISTEN_ADDR` | | `0.0.0.0:8443` | Kubernetes proxy listener |
 | `SCIM_LISTEN_ADDR` | | `0.0.0.0:8444` | SCIM listener (also serves `/healthz`, `/readyz`) |
 | `K8S_API_URL` | | `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` | Upstream apiserver |
@@ -161,7 +161,7 @@ Each release produces:
 
 - `ghcr.io/sigee-min/kiny:X.Y.Z`, `:X.Y` and `:latest` for linux/amd64 and linux/arm64, with buildx provenance.
 - For pre-releases (e.g. `1.0.0-rc.1`), only the `:X.Y.Z-rc.1` tag, and the GitHub Release is marked as a prerelease.
-- Release assets: static `scim-k8s-proxy-linux-{amd64,arm64}` binaries, `SHA256SUMS`, and release notes with the image digest.
+- Release assets: static `kiny-linux-{amd64,arm64}` binaries, `SHA256SUMS`, and release notes with the image digest.
 
 Dependabot opens weekly update PRs for Cargo, GitHub Actions and the Docker base image.
 

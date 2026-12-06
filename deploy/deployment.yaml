@@ -1,23 +1,23 @@
 # Prerequisites:
-#   kubectl -n kube-system create secret tls scim-k8s-proxy-tls --cert=tls.crt --key=tls.key
-#   kubectl -n kube-system create secret generic scim-k8s-proxy-scim-token --from-literal=token="$(openssl rand -hex 32)"
+#   kubectl -n kube-system create secret tls kiny-tls --cert=tls.crt --key=tls.key
+#   kubectl -n kube-system create secret generic kiny-scim-token --from-literal=token="$(openssl rand -hex 32)"
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: scim-k8s-proxy
+  name: kiny
   namespace: kube-system
-  labels: {app: scim-k8s-proxy}
+  labels: {app: kiny}
 spec:
   replicas: 2
   selector:
-    matchLabels: {app: scim-k8s-proxy}
+    matchLabels: {app: kiny}
   strategy:
     rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   template:
     metadata:
-      labels: {app: scim-k8s-proxy}
+      labels: {app: kiny}
     spec:
-      serviceAccountName: scim-k8s-proxy
+      serviceAccountName: kiny
       automountServiceAccountToken: true
       securityContext:
         runAsNonRoot: true
@@ -29,7 +29,7 @@ spec:
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
-            matchLabels: {app: scim-k8s-proxy}
+            matchLabels: {app: kiny}
       containers:
         - name: proxy
           image: ghcr.io/sigee-min/kiny:0.1.0
@@ -44,7 +44,7 @@ spec:
             - {name: OIDC_AUDIENCE, value: "kubernetes"}
             - {name: OIDC_USERNAME_CLAIM, value: "email"}
             - {name: STATE_SECRET_NAMESPACE, value: kube-system}
-            - {name: STATE_SECRET_NAME, value: scim-proxy-state}
+            - {name: STATE_SECRET_NAME, value: kiny-state}
           volumeMounts:
             - {name: tls, mountPath: /tls, readOnly: true}
             - {name: scim-token, mountPath: /scim-token, readOnly: true}
@@ -63,27 +63,27 @@ spec:
             capabilities: {drop: [ALL]}
       volumes:
         - name: tls
-          secret: {secretName: scim-k8s-proxy-tls}
+          secret: {secretName: kiny-tls}
         - name: scim-token
-          secret: {secretName: scim-k8s-proxy-scim-token}
+          secret: {secretName: kiny-scim-token}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: scim-k8s-proxy
+  name: kiny
   namespace: kube-system
 spec:
   minAvailable: 1
   selector:
-    matchLabels: {app: scim-k8s-proxy}
+    matchLabels: {app: kiny}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: scim-k8s-proxy
+  name: kiny
   namespace: kube-system
 spec:
-  selector: {app: scim-k8s-proxy}
+  selector: {app: kiny}
   ports:
     - {name: k8s-proxy, port: 443, targetPort: k8s-proxy}
 ---
@@ -91,10 +91,10 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: scim-k8s-proxy-scim
+  name: kiny-scim
   namespace: kube-system
 spec:
-  selector: {app: scim-k8s-proxy}
+  selector: {app: kiny}
   ports:
     - {name: scim, port: 443, targetPort: scim}
 ---
@@ -103,11 +103,11 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: scim-k8s-proxy
+  name: kiny
   namespace: kube-system
 spec:
   podSelector:
-    matchLabels: {app: scim-k8s-proxy}
+    matchLabels: {app: kiny}
   policyTypes: [Ingress]
   ingress:
     - ports: [{port: 8443}]

@@ -16,16 +16,16 @@ COPY src ./src
 # real crate instead of reusing the stub (independent of target/ layout).
 RUN find src -name '*.rs' -exec touch {} + \
  && cargo build --release --locked \
- && cp target/release/scim-k8s-proxy /scim-k8s-proxy
+ && cp target/release/kiny /kiny
 
 # `docker buildx build --target binary --output type=local,dest=out .`
 # exports just the static binary (used for GitHub Release assets).
 FROM scratch AS binary
-COPY --from=builder /scim-k8s-proxy /scim-k8s-proxy
+COPY --from=builder /kiny /kiny
 
 FROM scratch
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=builder /scim-k8s-proxy /scim-k8s-proxy
+COPY --from=builder /kiny /kiny
 USER 65532:65532
 EXPOSE 8443 8444
-ENTRYPOINT ["/scim-k8s-proxy"]
+ENTRYPOINT ["/kiny"]

@@ -1,4 +1,4 @@
-//! scim-k8s-proxy: SCIM 2.0 provisioning endpoint + OIDC-authenticated
+//! kiny: SCIM 2.0 provisioning endpoint + OIDC-authenticated
 //! Kubernetes impersonation proxy, with state kept in a single Secret.
 
 mod app;

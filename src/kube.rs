@@ -216,7 +216,7 @@ impl KubeClient {
             "metadata": {
                 "name": self.name,
                 "namespace": self.namespace,
-                "labels": {"app.kubernetes.io/managed-by": "scim-k8s-proxy"},
+                "labels": {"app.kubernetes.io/managed-by": "kiny"},
             },
             "data": { STATE_KEY: B64.encode(serde_json::to_vec(store)?) },
         });

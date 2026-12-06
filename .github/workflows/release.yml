@@ -121,7 +121,7 @@ jobs:
           set -euo pipefail
           mkdir -p digests dist
           touch "digests/${DIGEST#sha256:}"
-          mv out/scim-k8s-proxy "dist/scim-k8s-proxy-linux-${{ matrix.arch }}"
+          mv out/kiny "dist/kiny-linux-${{ matrix.arch }}"
       - uses: actions/upload-artifact@v7
         with:
           name: digest-${{ matrix.arch }}
@@ -208,8 +208,8 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          chmod +x scim-k8s-proxy-*
-          sha256sum scim-k8s-proxy-* > SHA256SUMS
+          chmod +x kiny-*
+          sha256sum kiny-* > SHA256SUMS
           cat > notes.md <<NOTES
           ## Container image
 
@@ -230,4 +230,4 @@ jobs:
             --notes-file notes.md \
             --generate-notes \
             "${flags[@]}" \
-            scim-k8s-proxy-linux-amd64 scim-k8s-proxy-linux-arm64 SHA256SUMS
+            kiny-linux-amd64 kiny-linux-arm64 SHA256SUMS
