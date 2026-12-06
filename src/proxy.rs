@@ -17,7 +17,9 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use crate::app::Shared;
 use crate::oidc::bearer_token;
 use crate::state::UserAccess;
-use crate::util::{json_response, BoxError, RespBody};
+use std::sync::atomic::AtomicU64;
+
+use crate::util::{json_response, log_gate, BoxError, RespBody};
 use crate::{info, warn};
 
 /// Headers that apply to a single hop and must not be forwarded.
@@ -43,6 +45,26 @@ fn k8s_status(code: StatusCode, reason: &str, message: &str) -> Response<RespBod
         "code": code.as_u16(),
     });
     json_response(code, "application/json", &v)
+}
+
+/// Name prefixes that carry built-in privileges: `system:` (system:masters,
+/// system:serviceaccount:..., node and controller identities) and
+/// `kubeadm:` (kubeadm >= 1.29 binds `kubeadm:cluster-admins` to
+/// cluster-admin). Compared case-insensitively to be safe.
+pub fn reserved(name: &str) -> bool {
+    ["system:", "kubeadm:"].iter().any(|p| {
+        name.get(..p.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(p))
+    })
+}
+
+fn unauthorized(message: &str) -> Response<RespBody> {
+    let mut r = k8s_status(StatusCode::UNAUTHORIZED, "Unauthorized", message);
+    // Make unauthenticated clients pay for a new TLS handshake instead of
+    // parking on a keep-alive slot.
+    r.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    r
 }
 
 fn forbidden(user: &str) -> Response<RespBody> {
@@ -90,26 +112,51 @@ pub fn sanitize_request_headers(h: &mut HeaderMap, upgrade: bool) {
     }
 }
 
+fn strip_hop_by_hop(h: &mut HeaderMap) {
+    let nominated: Vec<HeaderName> = h
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .filter_map(|t| HeaderName::from_bytes(t.trim().as_bytes()).ok())
+        .collect();
+    for n in nominated {
+        h.remove(n);
+    }
+    for n in HOP_BY_HOP {
+        h.remove(n);
+    }
+}
+
 pub fn inject_identity(
     h: &mut HeaderMap,
     access: &UserAccess,
     sa_token: &str,
+    group_prefix: &str,
     add_system_authenticated: bool,
 ) -> Result<(), &'static str> {
     let auth =
         HeaderValue::from_str(&format!("Bearer {sa_token}")).map_err(|_| "invalid SA token")?;
     h.insert(header::AUTHORIZATION, auth);
-    let user = HeaderValue::from_str(&access.user_name)
+    if reserved(&access.user_name) {
+        return Err("reserved username");
+    }
+    // from_bytes keeps UTF-8 names (obs-text) while still rejecting CR/LF/NUL.
+    let user = HeaderValue::from_bytes(access.user_name.as_bytes())
         .map_err(|_| "userName is not a valid header value")?;
     h.insert(HeaderName::from_static("impersonate-user"), user);
     let group_header = HeaderName::from_static("impersonate-group");
+    let mut name = String::new();
     for g in &access.groups {
+        name.clear();
+        name.push_str(group_prefix);
+        name.push_str(g);
         // Never let an IdP group name map onto a reserved Kubernetes group
         // such as system:masters.
-        if g.starts_with("system:") {
+        if reserved(&name) {
             continue;
         }
-        if let Ok(v) = HeaderValue::from_str(g) {
+        if let Ok(v) = HeaderValue::from_bytes(name.as_bytes()) {
             h.append(group_header.clone(), v);
         }
     }
@@ -130,11 +177,7 @@ fn upstream_uri(base: &str, uri: &Uri) -> Result<Uri, hyper::http::uri::InvalidU
 pub async fn handle(shared: Arc<Shared>, mut req: Request<Incoming>) -> Response<RespBody> {
     // 1. Authenticate.
     let Some(token) = bearer_token(req.headers()).map(str::to_owned) else {
-        return k8s_status(
-            StatusCode::UNAUTHORIZED,
-            "Unauthorized",
-            "bearer token required",
-        );
+        return unauthorized("bearer token required");
     };
     if !shared.ready() {
         return k8s_status(
@@ -146,25 +189,30 @@ pub async fn handle(shared: Arc<Shared>, mut req: Request<Incoming>) -> Response
     let username = match shared.oidc.verify(&token).await {
         Ok(u) => u,
         Err(e) => {
-            warn!("rejected token: {e}");
-            return k8s_status(StatusCode::UNAUTHORIZED, "Unauthorized", "invalid token");
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            static DROPPED: AtomicU64 = AtomicU64::new(0);
+            if let Some(n) = log_gate(&LAST, &DROPPED) {
+                warn!("rejected token: {e} ({n} more rejections not logged)");
+            }
+            return unauthorized("invalid token");
         }
     };
-    if username.starts_with("system:") {
+    if reserved(&username) {
         return k8s_status(StatusCode::FORBIDDEN, "Forbidden", "reserved username");
     }
 
     // 2. Authorise against the in-memory snapshot. The session token is
     //    taken *before* the final check so a revocation racing with this
     //    request either fails the check or cancels the token.
-    let user_id = match shared.snapshot.load().lookup(&username) {
+    let username: &str = &username;
+    let user_id = match shared.snapshot.load().lookup(username) {
         Some(a) if a.active => a.user_id.clone(),
-        _ => return forbidden(&username),
+        _ => return forbidden(username),
     };
     let cancel = shared.sessions.session_token(&user_id);
-    let access = match shared.snapshot.load().lookup(&username) {
+    let access = match shared.snapshot.load().lookup(username) {
         Some(a) if a.active && a.user_id == user_id => a.clone(),
-        _ => return forbidden(&username),
+        _ => return forbidden(username),
     };
 
     // 3+4. Strip client identity headers, inject impersonation headers.
@@ -177,6 +225,7 @@ pub async fn handle(shared: Arc<Shared>, mut req: Request<Incoming>) -> Response
         &mut parts.headers,
         &access,
         &sa,
+        &shared.cfg.group_prefix,
         shared.cfg.impersonate_system_authenticated,
     ) {
         return k8s_status(StatusCode::FORBIDDEN, "Forbidden", e);
@@ -199,7 +248,7 @@ pub async fn handle(shared: Arc<Shared>, mut req: Request<Incoming>) -> Response
                 return k8s_status(StatusCode::BAD_GATEWAY, "BadGateway", "kube-apiserver unreachable");
             }
         },
-        _ = cancel.cancelled() => return forbidden(&username),
+        _ = cancel.cancelled() => return forbidden(username),
     };
 
     if let Some(client_upgrade) = client_upgrade {
@@ -222,9 +271,7 @@ pub async fn handle(shared: Arc<Shared>, mut req: Request<Incoming>) -> Response
     }
 
     let (mut parts, body) = resp.into_parts();
-    for n in HOP_BY_HOP {
-        parts.headers.remove(n);
-    }
+    strip_hop_by_hop(&mut parts.headers);
     let body = CancellableBody::new(body, cancel);
     Response::from_parts(parts, BodyExt::boxed_unsync(body))
 }
@@ -343,9 +390,14 @@ mod tests {
             user_id: "u1".into(),
             user_name: "alice@x.com".into(),
             active: true,
-            groups: vec!["dev".into(), "system:masters".into(), "ops".into()],
+            groups: vec![
+                "dev".into(),
+                "system:masters".into(),
+                "SYSTEM:Masters".into(),
+                "ops".into(),
+            ],
         };
-        inject_identity(&mut h, &access, "sa-token", true).unwrap();
+        inject_identity(&mut h, &access, "sa-token", "", true).unwrap();
         assert_eq!(h.get(header::AUTHORIZATION).unwrap(), "Bearer sa-token");
         assert_eq!(h.get("impersonate-user").unwrap(), "alice@x.com");
         let groups: Vec<_> = h
@@ -354,6 +406,55 @@ mod tests {
             .map(|v| v.to_str().unwrap())
             .collect();
         assert_eq!(groups, vec!["dev", "ops", "system:authenticated"]);
+
+        let mut h = HeaderMap::new();
+        let admin = UserAccess {
+            user_name: "System:Admin".into(),
+            ..access.clone()
+        };
+        assert!(inject_identity(&mut h, &admin, "sa", "", false).is_err());
+        let utf8 = UserAccess {
+            user_name: "jürgen@x.com".into(),
+            groups: vec!["équipe".into()],
+            ..access
+        };
+        inject_identity(&mut h, &utf8, "sa", "", false).unwrap();
+        assert_eq!(
+            h.get("impersonate-user").unwrap().as_bytes(),
+            "jürgen@x.com".as_bytes()
+        );
+        assert_eq!(
+            h.get("impersonate-group").unwrap().as_bytes(),
+            "équipe".as_bytes()
+        );
+
+        let mut h = HeaderMap::new();
+        let kubeadm = UserAccess {
+            user_name: "a@x.com".into(),
+            groups: vec!["kubeadm:cluster-admins".into(), "dev".into()],
+            ..utf8
+        };
+        inject_identity(&mut h, &kubeadm, "sa", "", false).unwrap();
+        assert_eq!(h.get_all("impersonate-group").iter().count(), 1);
+        let mut h = HeaderMap::new();
+        inject_identity(&mut h, &kubeadm, "sa", "idp:", false).unwrap();
+        let groups: Vec<_> = h
+            .get_all("impersonate-group")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(groups, vec!["idp:kubeadm:cluster-admins", "idp:dev"]);
+    }
+
+    #[test]
+    fn response_hop_by_hop_is_stripped() {
+        let mut h = HeaderMap::new();
+        h.insert(header::CONNECTION, "close, x-hop".parse().unwrap());
+        h.insert("x-hop", "1".parse().unwrap());
+        h.insert(header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+        h.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        strip_hop_by_hop(&mut h);
+        assert_eq!(h.len(), 1);
     }
 
     #[test]

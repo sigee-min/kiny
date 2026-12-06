@@ -25,6 +25,11 @@ const ERROR_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:Error";
 const SCIM_CT: &str = "application/scim+json";
 const MAX_BODY: usize = 1 << 20;
 const MAX_PAGE: usize = 500;
+/// Longest accepted userName / displayName / externalId (bytes).
+const MAX_NAME: usize = 256;
+/// Largest serialised user record. Keeps opaque `name`/`emails` from
+/// bloating the single state Secret (1 MiB for everyone).
+const MAX_USER_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScimError {
@@ -282,20 +287,53 @@ fn as_bool(v: &Value) -> Option<bool> {
     }
 }
 
+/// Identity strings end up in HTTP headers and logs: no control
+/// characters, bounded length.
+fn valid_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_NAME && !s.chars().any(char::is_control)
+}
+
 fn as_nonempty_str(v: &Value, attr: &str) -> ScimResult<String> {
     match v.as_str().map(str::trim) {
-        Some(s) if !s.is_empty() => Ok(s.to_owned()),
+        Some(s) if valid_name(s) => Ok(s.to_owned()),
         _ => Err(ScimError::bad(
             "invalidValue",
-            &format!("{attr} must be a non-empty string"),
+            &format!("{attr} must be a non-empty string of at most {MAX_NAME} bytes without control characters"),
         )),
     }
 }
 
 fn opt_str(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str)
-        .map(str::to_owned)
+        .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
         .filter(|s| !s.is_empty())
+        .map(|mut s| {
+            if s.len() > MAX_NAME {
+                let mut cut = MAX_NAME;
+                while !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                s.truncate(cut);
+            }
+            s
+        })
+}
+
+fn check_user(u: &User) -> ScimResult<()> {
+    if crate::proxy::reserved(&u.user_name) {
+        return Err(ScimError::bad(
+            "invalidValue",
+            "userName uses a prefix reserved by Kubernetes",
+        ));
+    }
+    let n = serde_json::to_vec(u).map(|v| v.len()).unwrap_or(usize::MAX);
+    if n > MAX_USER_BYTES {
+        return Err(ScimError::bad(
+            "invalidValue",
+            &format!("user record too large ({n} > {MAX_USER_BYTES} bytes)"),
+        ));
+    }
+    Ok(())
 }
 
 /// Parses `attr eq "value"` (the only operator IdPs rely on for lookups).
@@ -438,10 +476,10 @@ fn ensure_unique_user_name(
     }
 }
 
-fn user_from_body(id: &str, body: &Value) -> ScimResult<User> {
+fn user_from_body(id: &str, body: &Value, default_active: bool) -> ScimResult<User> {
     let user_name = as_nonempty_str(body.get("userName").unwrap_or(&Value::Null), "userName")?;
     let active = match body.get("active") {
-        None | Some(Value::Null) => true,
+        None | Some(Value::Null) => default_active,
         Some(v) => {
             as_bool(v).ok_or_else(|| ScimError::bad("invalidValue", "active must be boolean"))?
         }
@@ -458,7 +496,8 @@ fn user_from_body(id: &str, body: &Value) -> ScimResult<User> {
 }
 
 pub fn create_user(store: &mut ScimStore, body: &Value, id: &str) -> ScimResult<Value> {
-    let u = user_from_body(id, body)?;
+    let u = user_from_body(id, body, true)?;
+    check_user(&u)?;
     ensure_unique_user_name(store, &u.user_name, None)?;
     let v = user_json(&u);
     store.users.insert(u.id.clone(), u);
@@ -466,10 +505,15 @@ pub fn create_user(store: &mut ScimStore, body: &Value, id: &str) -> ScimResult<
 }
 
 pub fn replace_user(store: &mut ScimStore, id: &str, body: &Value) -> ScimResult<Value> {
-    if !store.users.contains_key(id) {
-        return Err(ScimError::not_found("user not found"));
-    }
-    let u = user_from_body(id, body)?;
+    // A PUT that omits `active` must not silently re-enable a user that
+    // was deactivated.
+    let current_active = store
+        .users
+        .get(id)
+        .map(|u| u.active)
+        .ok_or_else(|| ScimError::not_found("user not found"))?;
+    let u = user_from_body(id, body, current_active)?;
+    check_user(&u)?;
     ensure_unique_user_name(store, &u.user_name, Some(id))?;
     let v = user_json(&u);
     store.users.insert(id.to_owned(), u);
@@ -488,12 +532,15 @@ fn set_user_attr(u: &mut User, attr: &str, v: &Value) -> ScimResult<()> {
                 .ok_or_else(|| ScimError::bad("invalidValue", "active must be boolean"))?
         }
         "username" => u.user_name = as_nonempty_str(v, "userName")?,
-        "externalid" => u.external_id = v.as_str().map(str::to_owned).filter(|s| !s.is_empty()),
-        "displayname" => u.display_name = v.as_str().map(str::to_owned).filter(|s| !s.is_empty()),
+        "externalid" => u.external_id = opt_str(Some(v)),
+        "displayname" => u.display_name = opt_str(Some(v)),
         "name" => u.name = v.is_object().then(|| v.clone()),
         "emails" => u.emails = v.is_array().then(|| v.clone()),
         sub if sub.starts_with("name.") => {
-            let key = &attr[5..];
+            // `a` may have had the URN prefix stripped: take the sub-attribute
+            // from the same offset in the original (case-preserved) string.
+            // ASCII lowercasing keeps byte offsets, so this is a char boundary.
+            let key = &attr[attr.len() - sub.len() + 5..];
             let name = u.name.get_or_insert_with(|| Value::Object(Map::new()));
             if let Some(obj) = name.as_object_mut() {
                 obj.insert(key.to_owned(), v.clone());
@@ -565,6 +612,7 @@ pub fn patch_user(store: &mut ScimStore, id: &str, body: &Value) -> ScimResult<V
             }
         }
     }
+    check_user(&u)?;
     ensure_unique_user_name(store, &u.user_name, Some(id))?;
     let v = user_json(&u);
     store.users.insert(id.to_owned(), u);
@@ -902,6 +950,16 @@ mod tests {
         )
         .unwrap();
         assert!(!s.users["u2"].active);
+        replace_user(
+            &mut s,
+            "u2",
+            &json!({"userName": "bobby@x.com", "displayName": "B"}),
+        )
+        .unwrap();
+        assert!(
+            !s.users["u2"].active,
+            "PUT without active must not re-enable"
+        );
     }
 
     #[test]
@@ -1011,5 +1069,151 @@ mod tests {
                 .status,
             StatusCode::CONFLICT
         );
+    }
+
+    #[test]
+    fn urn_prefixed_sub_attribute() {
+        let mut s = seeded();
+        patch_user(&mut s, "u1", &json!({"Operations": [{"op": "add",
+            "path": "urn:ietf:params:scim:schemas:core:2.0:User:name.familyName", "value": "Doe"}]}))
+        .unwrap();
+        assert_eq!(s.users["u1"].name.as_ref().unwrap()["familyName"], "Doe");
+    }
+
+    #[test]
+    fn identity_strings_are_validated() {
+        let mut s = seeded();
+        for bad in [
+            "a\r\nImpersonate-Group: system:masters",
+            "x\u{0}y",
+            "\t",
+            "",
+        ] {
+            assert_eq!(
+                create_user(&mut s, &json!({"userName": bad}), "u9")
+                    .unwrap_err()
+                    .status,
+                StatusCode::BAD_REQUEST,
+                "{bad:?}"
+            );
+            assert!(create_group(&mut s, &json!({"displayName": bad}), "g9").is_err());
+        }
+        for reserved in [
+            "system:admin",
+            "SYSTEM:kube-controller-manager",
+            "Kubeadm:x",
+        ] {
+            assert!(create_user(&mut s, &json!({"userName": reserved}), "u9").is_err());
+            assert!(patch_user(
+                &mut s,
+                "u1",
+                &json!({"Operations": [{"op": "replace", "path": "userName", "value": reserved}]})
+            )
+            .is_err());
+        }
+        let long = "a".repeat(MAX_NAME + 1);
+        assert!(create_user(&mut s, &json!({"userName": long}), "u9").is_err());
+        let huge =
+            json!({"userName": "big@x.com", "name": {"formatted": "x".repeat(MAX_USER_BYTES)}});
+        assert!(create_user(&mut s, &huge, "u9").is_err());
+        // Optional strings are cleaned instead of rejected.
+        let v = create_user(
+            &mut s,
+            &json!({"userName": "c@x.com", "displayName": "C\nD", "externalId": "é".repeat(200)}),
+            "u9",
+        )
+        .unwrap();
+        assert_eq!(v["displayName"], "CD");
+        assert!(v["externalId"].as_str().unwrap().len() <= MAX_NAME);
+    }
+
+    /// Tiny deterministic PRNG so the fuzz test needs no extra crates.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+            xs[(self.next() % xs.len() as u64) as usize]
+        }
+    }
+
+    #[test]
+    fn fuzz_parsers_never_panic() {
+        let atoms = [
+            "",
+            " ",
+            "\"",
+            "\\",
+            "[",
+            "]",
+            "eq",
+            " eq ",
+            "members",
+            "members[",
+            "value",
+            "name.",
+            "é",
+            "\u{212A}",
+            "😀",
+            "%",
+            "%2",
+            "%zz",
+            "%e9",
+            "+",
+            "&",
+            "=",
+            ":",
+            "urn:ietf:params:scim:schemas:core:2.0:User:",
+            "userName",
+            "active",
+            "\n",
+        ];
+        let ops = ["add", "Replace", "remove", "REMOVE", "copy", ""];
+        let values = [
+            json!(null),
+            json!(true),
+            json!("False"),
+            json!(1),
+            json!([]),
+            json!({}),
+            json!([{"value": "u1"}, {"value": 7}]),
+            json!({"value": "u2"}),
+            json!("x"),
+            json!({"userName": "z@x.com", "active": "true", "name": {"a": 1}}),
+        ];
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..20_000 {
+            let n = (r.next() % 6) as usize;
+            let path: String = (0..n).map(|_| r.pick(&atoms)).collect();
+            let _ = parse_eq_filter(&path);
+            let _ = member_value_filter(&path);
+            let _ = crate::util::query_params(Some(&path));
+            let mut s = seeded();
+            let op = json!({"Operations": [{
+                "op": r.pick(&ops),
+                "path": path,
+                "value": values[(r.next() % values.len() as u64) as usize].clone(),
+            }]});
+            let before = s.clone();
+            if patch_user(&mut s, "u1", &op).is_err() {
+                assert_eq!(s, before, "failed op must not mutate");
+            }
+            if patch_group(&mut s, "g1", &op).is_err() {
+                // groups only change on success
+            }
+            let _ = list_users(
+                &s,
+                &p(&[
+                    ("filter", &path),
+                    ("startIndex", "18446744073709551615"),
+                    ("count", "0"),
+                ]),
+            );
+            let _ = list_groups(&s, &p(&[("filter", &path)]));
+        }
     }
 }

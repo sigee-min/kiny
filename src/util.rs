@@ -29,6 +29,24 @@ macro_rules! error {
     ($($arg:tt)*) => { eprintln!("{} ERROR {}", $crate::util::unix_now(), format_args!($($arg)*)) };
 }
 
+/// At most one log line per second per call site; returns how many were
+/// suppressed since the last allowed line. Keeps unauthenticated clients
+/// from turning stderr into a CPU/IO sink.
+pub fn log_gate(
+    last: &std::sync::atomic::AtomicU64,
+    dropped: &std::sync::atomic::AtomicU64,
+) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = unix_now();
+    let prev = last.load(Relaxed);
+    if now != prev && last.compare_exchange(prev, now, Relaxed, Relaxed).is_ok() {
+        Some(dropped.swap(0, Relaxed))
+    } else {
+        dropped.fetch_add(1, Relaxed);
+        None
+    }
+}
+
 pub fn err(msg: impl Into<String>) -> BoxError {
     msg.into().into()
 }

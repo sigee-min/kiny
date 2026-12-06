@@ -75,7 +75,9 @@ pub struct UserAccess {
 /// Immutable, read-optimised view of the state. Swapped atomically.
 #[derive(Debug, Default)]
 pub struct StateSnapshot {
-    /// lowercase userName -> access info
+    /// ASCII-lowercased userName -> access info. Must fold exactly like
+    /// `ScimStore::user_by_name` (the uniqueness check), or two distinct
+    /// users could collide here (e.g. "\u{212A}" lowercases to "k").
     pub by_username: HashMap<String, UserAccess>,
     pub raw: ScimStore,
     pub resource_version: String,
@@ -92,24 +94,31 @@ impl StateSnapshot {
                     .push(g.display_name.clone());
             }
         }
-        let by_username = raw
-            .users
-            .values()
-            .map(|u| {
-                let mut groups = groups_of.remove(u.id.as_str()).unwrap_or_default();
-                groups.sort();
-                groups.dedup();
-                (
-                    u.user_name.to_lowercase(),
-                    UserAccess {
-                        user_id: u.id.clone(),
-                        user_name: u.user_name.clone(),
-                        active: u.active,
-                        groups,
-                    },
-                )
-            })
-            .collect();
+        let mut by_username: HashMap<String, UserAccess> = HashMap::with_capacity(raw.users.len());
+        let mut ambiguous: Vec<String> = Vec::new();
+        for u in raw.users.values() {
+            let mut groups = groups_of.remove(u.id.as_str()).unwrap_or_default();
+            groups.sort();
+            groups.dedup();
+            let key = u.user_name.to_ascii_lowercase();
+            let access = UserAccess {
+                user_id: u.id.clone(),
+                user_name: u.user_name.clone(),
+                active: u.active,
+                groups,
+            };
+            if by_username.insert(key.clone(), access).is_some() {
+                ambiguous.push(key);
+            }
+        }
+        // Two users that fold to the same login (only possible if the Secret
+        // was edited by hand): fail closed rather than pick one at random.
+        for key in ambiguous {
+            if let Some(a) = by_username.get_mut(&key) {
+                a.active = false;
+                a.groups.clear();
+            }
+        }
         StateSnapshot {
             by_username,
             raw,
@@ -118,7 +127,7 @@ impl StateSnapshot {
     }
 
     pub fn lookup(&self, user_name: &str) -> Option<&UserAccess> {
-        self.by_username.get(&user_name.to_lowercase())
+        self.by_username.get(&user_name.to_ascii_lowercase())
     }
 }
 
@@ -218,6 +227,45 @@ mod tests {
         let a = s.lookup("alice@example.COM").unwrap();
         assert_eq!(a.user_name, "Alice@Example.com");
         assert_eq!(a.groups, vec!["dev", "ops"]);
+    }
+
+    #[test]
+    fn unicode_case_folding_cannot_alias_users() {
+        // "\u{212A}" (KELVIN SIGN) lowercases to ASCII 'k' with Unicode rules
+        // but is not an ASCII case variant, so SCIM treats these as distinct.
+        let mut s = store(true, &[]);
+        let mut admin = s.users["u1"].clone();
+        admin.id = "u2".into();
+        admin.user_name = "kim@example.com".into();
+        s.users.insert("u2".into(), admin);
+        s.users.get_mut("u1").unwrap().user_name = "\u{212A}im@example.com".into();
+        s.groups.insert(
+            "g".into(),
+            Group {
+                id: "g".into(),
+                display_name: "admins".into(),
+                external_id: None,
+                members: ["u2".to_string()].into(),
+            },
+        );
+        let snap = StateSnapshot::build(s, "1".into());
+        assert_eq!(snap.lookup("kim@example.com").unwrap().user_id, "u2");
+        assert_eq!(snap.lookup("KIM@example.com").unwrap().user_id, "u2");
+        let kelvin = snap.lookup("\u{212A}im@example.com").unwrap();
+        assert_eq!(kelvin.user_id, "u1");
+        assert!(kelvin.groups.is_empty());
+    }
+
+    #[test]
+    fn colliding_logins_fail_closed() {
+        let mut s = store(true, &["dev"]);
+        let mut dup = s.users["u1"].clone();
+        dup.id = "u0".into();
+        dup.user_name = "alice@example.com".into();
+        s.users.insert("u0".into(), dup);
+        let snap = StateSnapshot::build(s, "1".into());
+        let a = snap.lookup("alice@example.com").unwrap();
+        assert!(!a.active && a.groups.is_empty());
     }
 
     #[test]

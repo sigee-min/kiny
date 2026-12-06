@@ -1,5 +1,6 @@
 //! OIDC ID-token verification with a cached JWKS.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,8 +27,20 @@ struct Key {
     key: DecodingKey,
 }
 
+/// Verified tokens, keyed by SHA-256 of the raw token, so steady-state
+/// requests skip the RSA/ECDSA verify and JSON parsing. Entries live until
+/// the token's own `exp`; the cache is dropped whenever the key set changes.
+const TOKEN_CACHE_MAX: usize = 1024;
+
+struct CachedToken {
+    username: Arc<str>,
+    exp: u64,
+}
+
 pub struct Oidc {
     issuer: String,
+    require_email_verified: bool,
+    cache: Mutex<HashMap<[u8; 32], CachedToken>>,
     audience: String,
     claim: String,
     http: HttpClient,
@@ -66,6 +79,8 @@ impl Oidc {
         }
         Ok(Oidc {
             issuer: cfg.oidc_issuer.clone(),
+            require_email_verified: cfg.oidc_require_email_verified,
+            cache: Mutex::new(HashMap::new()),
             audience: cfg.oidc_audience.clone(),
             claim: cfg.oidc_username_claim.clone(),
             http: build_client(roots, allow_http),
@@ -150,6 +165,7 @@ impl Oidc {
         }
         info!("loaded {} OIDC signing keys", keys.len());
         self.keys.store(Arc::new(keys));
+        self.cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.ready.store(true, Ordering::Release);
         Ok(())
     }
@@ -169,7 +185,44 @@ impl Oidc {
     }
 
     /// Verifies the bearer token and returns the configured username claim.
-    pub async fn verify(&self, token: &str) -> Result<String, AuthError> {
+    pub async fn verify(&self, token: &str) -> Result<Arc<str>, AuthError> {
+        let digest: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, token.as_bytes())
+            .as_ref()
+            .try_into()
+            .expect("sha256 is 32 bytes");
+        let now = crate::util::unix_now();
+        if let Some(c) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&digest)
+        {
+            if now < c.exp {
+                return Ok(c.username.clone());
+            }
+        }
+        let (username, exp) = self.verify_uncached(token).await?;
+        let username: Arc<str> = username.into();
+        if exp > now {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.len() >= TOKEN_CACHE_MAX {
+                cache.retain(|_, c| c.exp > now);
+                if cache.len() >= TOKEN_CACHE_MAX {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                digest,
+                CachedToken {
+                    username: username.clone(),
+                    exp,
+                },
+            );
+        }
+        Ok(username)
+    }
+
+    async fn verify_uncached(&self, token: &str) -> Result<(String, u64), AuthError> {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|e| AuthError::Invalid(format!("header: {e}")))?;
         if !matches!(header.alg, Algorithm::RS256 | Algorithm::ES256) {
@@ -189,14 +242,28 @@ impl Oidc {
             }
             other => other?,
         };
-        self.username_from_claims(&claims)
+        // `exp` is required by the validation above; cache without leeway.
+        let exp = claims
+            .get("exp")
+            .and_then(Value::as_f64)
+            .filter(|e| e.is_finite() && *e > 0.0)
+            .map(|e| e as u64)
+            .unwrap_or(0);
+        Ok((self.username_from_claims(&claims)?, exp))
     }
 
     fn username_from_claims(&self, claims: &Map<String, Value>) -> Result<String, AuthError> {
-        if self.claim == "email"
-            && claims.get("email_verified").and_then(Value::as_bool) == Some(false)
-        {
-            return Err(AuthError::Invalid("email not verified".into()));
+        if self.claim == "email" {
+            let verified = match claims.get("email_verified") {
+                Some(Value::Bool(b)) => Some(*b),
+                Some(Value::String(s)) => Some(s.eq_ignore_ascii_case("true")),
+                _ => None,
+            };
+            // Absent is only accepted when explicitly configured: IdPs such
+            // as Entra ID emit unverified, user-editable `email` claims.
+            if verified == Some(false) || (verified.is_none() && self.require_email_verified) {
+                return Err(AuthError::Invalid("email not verified".into()));
+            }
         }
         match claims.get(&self.claim).and_then(Value::as_str) {
             Some(s) if !s.is_empty() => Ok(s.to_owned()),

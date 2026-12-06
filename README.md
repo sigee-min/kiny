@@ -7,7 +7,7 @@ An ultra-light SCIM 2.0 server and Kubernetes impersonation proxy.
 
 kiny receives SCIM 2.0 provisioning events from your IdP (Okta, Entra ID, …), keeps users and groups in a single Kubernetes `Secret`, authenticates `kubectl` requests with OIDC, and forwards them to `kube-apiserver` with `Impersonate-*` headers.
 
-- Single-threaded tokio, HTTP/1.1, rustls (ring), no OpenSSL. The `FROM scratch` image is **3.4 MB**, and RSS stays **under 10 MB** in use.
+- Single-threaded tokio, HTTP/1.1, rustls (ring), no OpenSSL. The `FROM scratch` image is **3.5 MB**; RSS is **2 MB** idle and stays **under 10 MB** at the connection cap.
 - Management plane (SCIM, `:8444`) and data plane (Kubernetes proxy, `:8443`) listen on separate ports, so each can have its own `NetworkPolicy`.
 - No database, PVC or Redis. State lives in one `Secret`: written with optimistic locking and synchronised across replicas with a watch.
 - Deprovisioning takes effect immediately: when a user is deactivated, deleted or loses a group, their open `exec`, `attach`, `port-forward`, `watch` and `logs -f` streams are cut on every replica.
@@ -37,9 +37,9 @@ kiny receives SCIM 2.0 provisioning events from your IdP (Okta, Entra ID, …), 
 | `src/kube.rs` | apiserver client: ServiceAccount token reload every 5 minutes, Secret GET/POST/PATCH/WATCH |
 | `src/sync.rs` | Secret watch loop (exponential backoff, full re-read on 410 or disconnect), group-commit writer with 409 retries |
 | `src/scim.rs` | SCIM `/Users`, `/Groups`, `ServiceProviderConfig`, `ResourceTypes`; pure functions, unit tested |
-| `src/oidc.rs` | Discovery and cached JWKS, RS256/ES256, forced refresh on unknown `kid` (at most every 30 s), hourly refresh |
+| `src/oidc.rs` | Discovery and cached JWKS, RS256/ES256, forced refresh on unknown `kid` (at most every 30 s), hourly refresh, verified-token cache |
 | `src/proxy.rs` | Header stripping and injection, streaming proxy, SPDY/WebSocket upgrade piping, session cancellation |
-| `src/server.rs` | TLS listener, `Semaphore` connection cap, `max_buf_size(16 KiB)`, header read timeout |
+| `src/server.rs` | TLS listener, global and per-IP connection caps, handshake/header/write-stall timeouts, `max_buf_size(16 KiB)` |
 
 ## Build and deploy
 
@@ -85,6 +85,7 @@ Point the cluster's `server` at the kiny proxy Service and set `certificate-auth
 | `OIDC_ISSUER_URL` | yes | – | e.g. `https://org.okta.com/oauth2/default` |
 | `OIDC_AUDIENCE` | yes | – | Expected JWT `aud` |
 | `OIDC_USERNAME_CLAIM` | | `email` | JWT claim matched against SCIM `userName` |
+| `OIDC_REQUIRE_EMAIL_VERIFIED` | | `true` | With the `email` claim, reject tokens that lack `email_verified: true` |
 | `OIDC_CA_PATH` | | system roots | CA bundle for an IdP with a private CA |
 | `STATE_SECRET_NAMESPACE` | yes | – | Namespace of the state Secret |
 | `STATE_SECRET_NAME` | | `kiny-state` | Name of the state Secret |
@@ -92,8 +93,11 @@ Point the cluster's `server` at the kiny proxy Service and set `certificate-auth
 | `SCIM_LISTEN_ADDR` | | `0.0.0.0:8444` | SCIM listener (also serves `/healthz`, `/readyz`) |
 | `K8S_API_URL` | | `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` | Upstream apiserver |
 | `SA_TOKEN_PATH` / `SA_CA_PATH` | | `/var/run/secrets/kubernetes.io/serviceaccount/{token,ca.crt}` | ServiceAccount credentials |
+| `IMPERSONATE_GROUP_PREFIX` | | – | Prefix added to every SCIM group in `Impersonate-Group` (e.g. `idp:`), like the apiserver's `--oidc-groups-prefix` |
 | `IMPERSONATE_SYSTEM_AUTHENTICATED` | | `false` | Also send `Impersonate-Group: system:authenticated` (the apiserver normally adds it on its own) |
-| `MAX_CONNECTIONS` | | `256` | Concurrent connection cap per listener |
+| `MAX_CONNECTIONS` | | `256` | Concurrent connections on the proxy listener (about 30 KB each) |
+| `MAX_CONNECTIONS_PER_IP` | | `64` | Concurrent proxy connections per client IP; `0` disables. Raise it if many users share one source IP (SNAT) |
+| `SCIM_MAX_CONNECTIONS` | | `32` | Concurrent connections on the SCIM listener |
 | `STATE_WRITE_MAX_RETRIES` | | `3` | Retries per write batch after a 409 Conflict on the state Secret |
 
 ¹ One of `SCIM_BEARER_TOKEN` or `SCIM_BEARER_TOKEN_FILE` is required.
@@ -111,9 +115,13 @@ Implements the subset of RFC 7643/7644 that Okta and Entra ID provisioning use:
 ## Design notes
 
 - **Header spoofing is impossible.** Every client `Impersonate-*` header (any case) and the client `Authorization` header are removed before kiny injects its own `Authorization: Bearer <SA token>`, `Impersonate-User` and one `Impersonate-Group` per SCIM group.
-- **Reserved names are blocked.** SCIM groups named `system:*` (e.g. `system:masters`) are never injected, and `system:*` usernames are rejected with 403. A mistake in IdP group naming can't grant cluster-admin.
-- **Unverified emails are rejected.** With the default `email` claim, tokens with `email_verified: false` are refused.
-- **Sessions end on any privilege reduction.** Live streams are cancelled when a user is deactivated, deleted or renamed, or loses any group.
+- **Reserved names are blocked twice.** SCIM refuses `userName`s starting with `system:` or `kubeadm:` (any case), and the proxy never injects such a user or group, so neither `system:masters` nor kubeadm's `kubeadm:cluster-admins` can be granted from the IdP. Set `IMPERSONATE_GROUP_PREFIX` to keep IdP groups in their own namespace entirely.
+- **One login, one user.** Login lookup folds case exactly like SCIM's uniqueness check (ASCII only), so look-alike Unicode names such as `\u212Aate` (Kelvin sign) can't resolve to `kate`. Identity strings with control characters, or over 256 bytes, are rejected with `400`.
+- **Unverified emails are rejected.** With the default `email` claim, tokens must carry `email_verified: true`. Entra ID doesn't send this claim and its `email` is user-editable, so use `OIDC_USERNAME_CLAIM=upn` (or `preferred_username`) there rather than turning the check off.
+- **Unauthenticated clients can't hold the proxy.** TLS handshakes time out after 5 s and request heads (including keep-alive idle) after 15 s. `401` responses close the connection, and each client IP gets at most 64 slots. A peer that stops reading for 60 s is dropped, but quiet watches and exec sessions are unaffected. Rejected-token logs are limited to one line per second.
+- **Verified tokens are cached.** Tokens are cached by SHA-256 until their `exp`, so steady-state requests skip signature verification. The cache is cleared whenever the JWKS changes.
+- **Sessions end on any privilege reduction.** Live streams are cancelled when a user is deactivated, deleted or renamed, or loses any group. A `PUT` that omits `active` keeps the current value, so a profile update can't re-enable a deactivated user. A write that is a no-op locally is confirmed against the live Secret before it succeeds, so a stale replica can't swallow a deactivation.
+- **Watches can't silently die.** Watch windows are 60 s, a stream silent for 75 s is restarted, apiserver calls time out after 15 s, and connections use TCP keepalive.
 - **Writes use JSON merge `PATCH` with `metadata.resourceVersion`.** It gives the same 409 optimistic-locking semantics as `PUT`, without wiping labels or annotations set by Helm or other tools.
 - **One writer per replica with group commit.** SCIM changes queued while a PATCH is in flight go out together in the next PATCH. This prevents one replica from starving the other when both write continuously; retries use jittered backoff and re-read the Secret after the backoff.
 - **Health probes are only on the SCIM port.** `/healthz` (liveness) and `/readyz` (state and JWKS loaded) live there, because on `:8443` they would shadow the apiserver's own `/healthz`.
@@ -125,8 +133,14 @@ Tested on a single-node kind cluster with 2 replicas and the `FROM scratch` imag
 | Check | Result |
 | --- | --- |
 | Memory: 500 users / 51 groups loaded, 20 concurrent `kubectl` requests × 3 plus live watch and exec | RSS **4.7 MB** idle, **5.6–6.0 MB** under load, **8.3 MB** peak (VmHWM, including bulk SCIM writes) |
+| Memory per connection: 128 idle authenticated TLS keep-alive connections | **5.9 MB** RSS (about 30 KB per connection) |
+| CPU: 20 keep-alive clients listing pods for 20 s at the 100m CPU limit | **0.33 ms** CPU per proxied request, 302 req/s, 0 errors (`opt-level = "s"`; `"z"` used 0.53 ms per request for a 0.14 MB smaller image) |
+| Token attacks: `alg: none`, HS256 signed with the JWKS, tampered payload, expired, wrong `aud`, `email_verified` false or missing | all `401` |
+| Identity attacks: Kelvin-sign look-alike of a provisioned user, `SYSTEM:` claim, groups `system:masters`, `kubeadm:cluster-admins`, CRLF in `userName` | separate unprivileged user, `403`, groups never injected, SCIM `400` |
+| Request smuggling: `Content-Length` + `Transfer-Encoding`, obfuscated `Transfer-Encoding`, obs-fold header continuation, 32 KB header | `400`, `400`, `400`, `431` |
+| Connection exhaustion: 300 raw TCP sockets from one pod; pipelining without reading | 64 accepted and dropped after 5 s, other clients served in 9 ms; stalled connection closed at 60 s |
 | Header spoofing: sent `Impersonate-Group: system:masters`, `impersonate-user: admin`, `IMPERSONATE-EXTRA-x` | apiserver saw only `alice@company.com`, `[k8s-dev-group, system:authenticated]` |
-| Instant revocation: `exec`, `get -w`, `logs -f` open via pod B; `PATCH active=false` sent to pod A | Pod B closed all three streams **~85 ms** after the PATCH started; later requests get 403 |
+| Instant revocation: `exec`, `get -w`, `logs -f` open via pod B; `PATCH active=false` sent to pod A | Pod B closed all three streams **~85 ms** after the PATCH started (a lone watch: **12 ms**); later requests get 403 |
 | HA propagation: group removal via pod A, read via pod B | Visible on the first read after the PATCH (170 ms including the PATCH) |
 | Restart: both pods force-deleted | Both new pods loaded `500 users, 51 groups` with the same permissions |
 | Concurrent writes: 8 parallel SCIM writers across both pods, ~550 writes | 33 conflicts absorbed by retries; 2 transient 503s handled by client retry |
@@ -138,6 +152,8 @@ When both replicas write continuously, the default of 3 retries occasionally ret
 - No TLS certificate hot reload; rotate certificates with a rolling restart.
 - A Secret holds at most 1 MiB, which fits roughly 3,000 users with the current schema (500 users with names and emails take 165 KB).
 - SCIM filters support only `attr eq "value"`, which is enough for Okta and Entra ID provisioning.
+- `MAX_CONNECTIONS_PER_IP` counts the source IP kiny sees. Behind SNAT (e.g. a `LoadBalancer` with `externalTrafficPolicy: Cluster`), many users share one IP; use `externalTrafficPolicy: Local` or raise the limit.
+- resourceVersions are compared numerically. After an etcd restore that rewinds them, restart kiny so it reloads the Secret.
 
 ## CI and releases
 

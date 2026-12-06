@@ -24,8 +24,16 @@ pub struct Config {
     pub sa_ca_path: String,
     /// Also send `Impersonate-Group: system:authenticated`.
     pub impersonate_system_authenticated: bool,
-    /// Max concurrent TCP connections per listener.
+    /// Max concurrent connections on the proxy listener.
     pub max_connections: usize,
+    /// Max concurrent connections on the SCIM listener (IdP + probes).
+    pub scim_max_connections: usize,
+    /// Max concurrent proxy connections from one client IP (0 = unlimited).
+    pub max_connections_per_ip: usize,
+    /// Prepended to every SCIM group name sent as `Impersonate-Group`.
+    pub group_prefix: String,
+    /// With the `email` claim, require `email_verified: true`.
+    pub oidc_require_email_verified: bool,
     /// Retries after a 409 on the state Secret (per write batch).
     pub state_write_max_retries: u32,
 }
@@ -44,6 +52,13 @@ fn required(name: &str) -> Result<String> {
 fn addr(name: &str, default: &str) -> Result<SocketAddr> {
     let v = var(name).unwrap_or_else(|| default.to_owned());
     v.parse().map_err(|e| err(format!("{name}={v}: {e}")))
+}
+
+fn number(name: &str, default: usize) -> Result<usize> {
+    var(name)
+        .map(|v| v.parse::<usize>().map_err(|e| err(format!("{name}: {e}"))))
+        .transpose()
+        .map(|v| v.unwrap_or(default))
 }
 
 fn boolean(name: &str, default: bool) -> bool {
@@ -84,14 +99,9 @@ impl Config {
             }
         };
 
-        let max_connections = var("MAX_CONNECTIONS")
-            .map(|v| {
-                v.parse::<usize>()
-                    .map_err(|e| err(format!("MAX_CONNECTIONS: {e}")))
-            })
-            .transpose()?
-            .unwrap_or(256)
-            .max(1);
+        let max_connections = number("MAX_CONNECTIONS", 256)?.max(1);
+        let scim_max_connections = number("SCIM_MAX_CONNECTIONS", 32)?.max(1);
+        let max_connections_per_ip = number("MAX_CONNECTIONS_PER_IP", 64)?;
 
         let state_write_max_retries = var("STATE_WRITE_MAX_RETRIES")
             .map(|v| {
@@ -101,6 +111,15 @@ impl Config {
             .transpose()?
             .unwrap_or(3)
             .min(20);
+
+        let group_prefix = std::env::var("IMPERSONATE_GROUP_PREFIX").unwrap_or_default();
+        if group_prefix.chars().any(char::is_control)
+            || crate::proxy::reserved(&format!("{group_prefix}x"))
+        {
+            return Err(err(
+                "IMPERSONATE_GROUP_PREFIX must not be a reserved prefix",
+            ));
+        }
 
         Ok(Config {
             proxy_addr: addr("PROXY_LISTEN_ADDR", "0.0.0.0:8443")?,
@@ -121,6 +140,10 @@ impl Config {
             sa_ca_path: var("SA_CA_PATH").unwrap_or_else(|| format!("{SA_DIR}/ca.crt")),
             impersonate_system_authenticated: boolean("IMPERSONATE_SYSTEM_AUTHENTICATED", false),
             max_connections,
+            scim_max_connections,
+            max_connections_per_ip,
+            group_prefix,
+            oidc_require_email_verified: boolean("OIDC_REQUIRE_EMAIL_VERIFIED", true),
             state_write_max_retries,
         })
     }

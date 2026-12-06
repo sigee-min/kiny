@@ -59,6 +59,7 @@ async fn run() -> Result<()> {
         cfg.proxy_addr,
         tls.clone(),
         cfg.max_connections,
+        cfg.max_connections_per_ip,
         shared.clone(),
         proxy::handle,
     );
@@ -66,7 +67,8 @@ async fn run() -> Result<()> {
         "scim",
         cfg.scim_addr,
         tls,
-        cfg.max_connections,
+        cfg.scim_max_connections,
+        0,
         shared.clone(),
         scim::handle,
     );

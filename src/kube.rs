@@ -26,6 +26,11 @@ pub type HttpClient = Client<HttpsConnector<HttpConnector>, ReqBody>;
 
 pub const STATE_KEY: &str = "state.json";
 const MAX_SECRET_BYTES: usize = 4 << 20;
+/// Bound on every non-watch apiserver call (headers and body).
+const API_TIMEOUT: Duration = Duration::from_secs(15);
+/// Server-side watch window. Short windows bound how long a silently dead
+/// watch can go unnoticed; re-watching from a resourceVersion is cheap.
+pub const WATCH_WINDOW_SECS: u64 = 60;
 
 pub fn req_body(b: impl Into<Bytes>) -> ReqBody {
     Full::new(b.into())
@@ -66,6 +71,8 @@ pub fn build_client(roots: rustls::RootCertStore, allow_http: bool) -> HttpClien
     http.enforce_http(false);
     http.set_nodelay(true);
     http.set_connect_timeout(Some(Duration::from_secs(10)));
+    // Detect half-open connections (e.g. apiserver failover) on idle watches.
+    http.set_keepalive(Some(Duration::from_secs(30)));
     let b = HttpsConnectorBuilder::new().with_tls_config(tls);
     let b = if allow_http {
         b.https_or_http()
@@ -174,7 +181,11 @@ impl KubeClient {
         if let Some(ct) = ctype {
             b = b.header(header::CONTENT_TYPE, ct);
         }
-        Ok(self.http.request(b.body(req_body(body))?).await?)
+        let req = b.body(req_body(body))?;
+        tokio::time::timeout(API_TIMEOUT, self.http.request(req))
+            .await
+            .map_err(|_| err("apiserver request timed out"))?
+            .map_err(Into::into)
     }
 
     fn secret_path(&self) -> String {
@@ -186,7 +197,9 @@ impl KubeClient {
 
     async fn json_or_err(resp: Response<Incoming>, what: &str) -> Result<serde_json::Value> {
         let status = resp.status();
-        let body = read_body(resp, MAX_SECRET_BYTES).await?;
+        let body = tokio::time::timeout(API_TIMEOUT, read_body(resp, MAX_SECRET_BYTES))
+            .await
+            .map_err(|_| err(format!("{what}: reading response timed out")))??;
         if !status.is_success() {
             return Err(err(format!(
                 "{what}: HTTP {status}: {}",
@@ -262,8 +275,8 @@ impl KubeClient {
 
     pub async fn watch_secret(&self, resource_version: &str) -> Result<Response<Incoming>> {
         let path = format!(
-            "/api/v1/namespaces/{}/secrets?fieldSelector=metadata.name%3D{}&watch=true&resourceVersion={}&allowWatchBookmarks=true&timeoutSeconds=290",
-            self.namespace, self.name, resource_version
+            "/api/v1/namespaces/{}/secrets?fieldSelector=metadata.name%3D{}&watch=true&resourceVersion={}&allowWatchBookmarks=true&timeoutSeconds={}",
+            self.namespace, self.name, resource_version, WATCH_WINDOW_SECS
         );
         let resp = self.call(Method::GET, &path, None, Bytes::new()).await?;
         if !resp.status().is_success() {

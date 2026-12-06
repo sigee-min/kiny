@@ -63,7 +63,13 @@ async fn load_and_watch(shared: &Shared) -> Result<()> {
         let resp = shared.kube.watch_secret(&rv).await?;
         let mut body = resp.into_body();
         let mut buf = BytesMut::new();
-        while let Some(frame) = body.frame().await {
+        // The server closes the window after WATCH_WINDOW_SECS; no frame for
+        // longer than that means the connection is dead.
+        let idle = Duration::from_secs(crate::kube::WATCH_WINDOW_SECS + 15);
+        while let Some(frame) = tokio::time::timeout(idle, body.frame())
+            .await
+            .map_err(|_| err("watch stalled"))?
+        {
             let frame = frame?;
             let Some(data) = frame.data_ref() else {
                 continue;
@@ -192,7 +198,24 @@ async fn commit(shared: &Shared, batch: &mut [WriteReq]) -> Vec<Result<Value, Sc
         let mut next = base.clone();
         let results: Vec<_> = batch.iter_mut().map(|r| (r.op)(&mut next)).collect();
         if next == base {
-            return results;
+            // Nothing to write *relative to our view*. That view may be stale
+            // (another replica just changed the Secret), so a no-op such as
+            // "deactivate an already inactive user" must be confirmed against
+            // the live object before we report success.
+            match shared.kube.get_secret().await {
+                Ok(Some((_, r))) if r == rv => return results,
+                Ok(Some((s, r))) => {
+                    shared.apply_state(s.clone(), r.clone());
+                    base = s;
+                    rv = r;
+                    continue;
+                }
+                Ok(None) => return fail(ScimError::unavailable("state Secret missing")),
+                Err(e) => {
+                    error!("re-reading state: {e}");
+                    return fail(ScimError::unavailable("failed to re-read state"));
+                }
+            }
         }
         match shared.kube.patch_secret(&next, &rv).await {
             Ok(PatchOutcome::Updated(stored, new_rv)) => {
