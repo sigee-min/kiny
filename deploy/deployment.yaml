@@ -1,0 +1,117 @@
+# Prerequisites:
+#   kubectl -n kube-system create secret tls scim-k8s-proxy-tls --cert=tls.crt --key=tls.key
+#   kubectl -n kube-system create secret generic scim-k8s-proxy-scim-token --from-literal=token="$(openssl rand -hex 32)"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scim-k8s-proxy
+  namespace: kube-system
+  labels: {app: scim-k8s-proxy}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: scim-k8s-proxy}
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  template:
+    metadata:
+      labels: {app: scim-k8s-proxy}
+    spec:
+      serviceAccountName: scim-k8s-proxy
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: scim-k8s-proxy}
+      containers:
+        - name: proxy
+          image: ghcr.io/sigee-min/scim-k8s-proxy:0.1.0
+          ports:
+            - {name: k8s-proxy, containerPort: 8443}
+            - {name: scim, containerPort: 8444}
+          env:
+            - {name: TLS_CERT_PATH, value: /tls/tls.crt}
+            - {name: TLS_KEY_PATH, value: /tls/tls.key}
+            - {name: SCIM_BEARER_TOKEN_FILE, value: /scim-token/token}
+            - {name: OIDC_ISSUER_URL, value: "https://org.okta.com/oauth2/default"}
+            - {name: OIDC_AUDIENCE, value: "kubernetes"}
+            - {name: OIDC_USERNAME_CLAIM, value: "email"}
+            - {name: STATE_SECRET_NAMESPACE, value: kube-system}
+            - {name: STATE_SECRET_NAME, value: scim-proxy-state}
+          volumeMounts:
+            - {name: tls, mountPath: /tls, readOnly: true}
+            - {name: scim-token, mountPath: /scim-token, readOnly: true}
+          livenessProbe:
+            httpGet: {path: /healthz, port: scim, scheme: HTTPS}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: scim, scheme: HTTPS}
+            periodSeconds: 2
+          resources:
+            requests: {memory: 4Mi, cpu: 10m}
+            limits: {memory: 16Mi, cpu: 100m}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      volumes:
+        - name: tls
+          secret: {secretName: scim-k8s-proxy-tls}
+        - name: scim-token
+          secret: {secretName: scim-k8s-proxy-scim-token}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: scim-k8s-proxy
+  namespace: kube-system
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: scim-k8s-proxy}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scim-k8s-proxy
+  namespace: kube-system
+spec:
+  selector: {app: scim-k8s-proxy}
+  ports:
+    - {name: k8s-proxy, port: 443, targetPort: k8s-proxy}
+---
+# Management plane on its own Service so it can be exposed separately.
+apiVersion: v1
+kind: Service
+metadata:
+  name: scim-k8s-proxy-scim
+  namespace: kube-system
+spec:
+  selector: {app: scim-k8s-proxy}
+  ports:
+    - {name: scim, port: 443, targetPort: scim}
+---
+# SCIM port reachable only from the ingress controller namespace that fronts
+# the IdP; the kubectl port from anywhere.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: scim-k8s-proxy
+  namespace: kube-system
+spec:
+  podSelector:
+    matchLabels: {app: scim-k8s-proxy}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{port: 8443}]
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: ingress-nginx}
+      ports: [{port: 8444}]

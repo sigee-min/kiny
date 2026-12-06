@@ -1,0 +1,9 @@
+target
+.git
+.github
+deploy
+*.md
+*.pem
+*.key
+*.crt
+.env*
