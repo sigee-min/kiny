@@ -147,6 +147,8 @@ Tested on a single-node kind cluster with 2 replicas and the `FROM scratch` imag
 | Connection exhaustion: 300 raw TCP sockets from one pod; pipelining without reading | 64 accepted and dropped after 5 s, other clients served in 9 ms; stalled connection closed at 60 s |
 | Header spoofing: sent `Impersonate-Group: system:masters`, `impersonate-user: admin`, `IMPERSONATE-EXTRA-x` | apiserver saw only `alice@company.com`, `[k8s-dev-group, system:authenticated]` |
 | Instant revocation: `exec`, `get -w`, `logs -f` open via pod B; `PATCH active=false` sent to pod A | Pod B closed all three streams **~85 ms** after the PATCH started (a lone watch: **10–50 ms**); later requests get 403 |
+| Streaming through kiny over WebSocket (kubectl default) and SPDY: `exec -it`, `exec -i`, `attach`, `attach -i`, `cp` (300 KB), `port-forward` | TTY allocated, stdin forwarded both ways, `cp` round-trip byte-identical, `port-forward` 20/20 `200` on both protocols |
+| Revocation of open sessions: `port-forward`, `attach -i`, `exec -i` open; `PATCH active=false` | All three closed within ~1.5 s of sending (client startup included); the `port-forward` listener exits and later requests get 403 |
 | HA propagation: group removal via pod A, read via pod B | Visible on the first read after the PATCH (170 ms including the PATCH) |
 | Restart: both pods force-deleted | Both new pods loaded `500 users, 51 groups` with the same permissions |
 | Concurrent writes: 8 parallel SCIM writers across both pods, ~550 writes | 33 conflicts absorbed by retries; 2 transient 503s handled by client retry |
