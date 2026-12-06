@@ -1,7 +1,7 @@
 name: Release
 
 # Manual release: Actions -> Release -> Run workflow, enter the version.
-# Publishes ghcr.io/<owner>/scim-k8s-proxy:{X.Y.Z, X.Y[, latest]} for
+# Publishes ghcr.io/<owner>/kiny:{X.Y.Z, X.Y[, latest]} for
 # linux/amd64 + linux/arm64, then creates tag vX.Y.Z and a GitHub Release
 # with static binaries.
 on:
@@ -57,7 +57,7 @@ jobs:
           [[ "$VERSION" == *-* ]] && PRERELEASE=true
           {
             echo "version=$VERSION"
-            echo "image=ghcr.io/${OWNER,,}/scim-k8s-proxy"
+            echo "image=ghcr.io/${OWNER,,}/kiny"
             echo "prerelease=$PRERELEASE"
           } >> "$GITHUB_OUTPUT"
 

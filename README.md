@@ -1,42 +1,67 @@
-# scim-k8s-proxy
+# kiny
 
-[![CI](https://github.com/sigee-min/scim-k8s-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/sigee-min/scim-k8s-proxy/actions/workflows/ci.yml)
+[![CI](https://github.com/sigee-min/kiny/actions/workflows/ci.yml/badge.svg)](https://github.com/sigee-min/kiny/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-IdP(Okta, Entra ID)의 SCIM 2.0 프로비저닝을 받아 사용자/그룹 상태를 K8s `Secret` 하나에 저장하고, OIDC로 인증된 `kubectl` 요청을 `Impersonate-*` 헤더를 붙여 `kube-apiserver`로 넘기는 초경량 프록시입니다.
+An ultra-light SCIM 2.0 server and Kubernetes impersonation proxy.
 
-- 단일 스레드 tokio, HTTP/1.1, rustls(ring), OpenSSL 없음, `FROM scratch` 이미지 **3.4 MB**
-- 관리 평면(SCIM, `:8444`)과 데이터 평면(K8s 프록시, `:8443`)은 포트가 분리됨
-- 상태 저장소는 `Secret` 하나: 낙관적 락으로 쓰고 watch로 동기화하므로 DB/PVC가 필요 없음
+kiny receives SCIM 2.0 provisioning events from your IdP (Okta, Entra ID, …), keeps users and groups in a single Kubernetes `Secret`, authenticates `kubectl` requests with OIDC, and forwards them to `kube-apiserver` with `Impersonate-*` headers.
 
-## 구조
+- Single-threaded tokio, HTTP/1.1, rustls (ring), no OpenSSL. The `FROM scratch` image is **3.4 MB**, and RSS stays **under 10 MB** in use.
+- Management plane (SCIM, `:8444`) and data plane (Kubernetes proxy, `:8443`) listen on separate ports, so each can have its own `NetworkPolicy`.
+- No database, PVC or Redis. State lives in one `Secret`: written with optimistic locking and synchronised across replicas with a watch.
+- Deprovisioning takes effect immediately: when a user is deactivated, deleted or loses a group, their open `exec`, `attach`, `port-forward`, `watch` and `logs -f` streams are cut on every replica.
 
-| 파일 | 역할 |
+```text
+[IdP: Okta / Entra ID]                 [User: kubectl (OIDC JWT)]
+          │ SCIM (bearer token)                    │ HTTPS
+          ▼                                        ▼
+┌────────────────────────── kiny pod ──────────────────────────┐
+│  SCIM server :8444                  K8s proxy :8443           │
+│   /scim/v2/Users, /Groups            1. verify OIDC JWT       │
+│   write ─▶ Secret (409 retry)        2. look up user/groups   │
+│                                      3. strip Impersonate-*   │
+│  Secret watcher ─▶ ArcSwap<State>    4. inject identity       │
+│                    SessionTracker    5. stream / upgrade      │
+└──────────────┬──────────────────────────────────┬────────────┘
+               │ get / watch / patch Secret        │ impersonated requests
+               ▼                                   ▼
+                     kube-apiserver
+```
+
+## Source layout
+
+| File | Responsibility |
 | --- | --- |
-| `src/state.rs` | `ScimStore`(영속 모델), `StateSnapshot`(O(1) 조회 인덱스), 권한 축소 diff, `SessionTracker`(유저별 `CancellationToken`) |
-| `src/kube.rs` | apiserver 클라이언트: SA 토큰 5분 주기 리로드, Secret GET/POST/PATCH/WATCH |
-| `src/sync.rs` | Secret watch 루프(지수 백오프, 410/단절 시 전체 재조회), 그룹 커밋 writer + 409 재시도 |
-| `src/scim.rs` | SCIM `/Users`, `/Groups`, `ServiceProviderConfig`, `ResourceTypes`; 순수 함수로 작성되어 단위 테스트 가능 |
-| `src/oidc.rs` | discovery → JWKS 캐시, RS256/ES256, 모르는 `kid`면 강제 리프레시(최대 30초에 1회), 1시간 주기 리프레시 |
-| `src/proxy.rs` | 헤더 제거/주입, 스트리밍 프록시, 업그레이드(SPDY/WebSocket) 파이프, 세션 취소 |
-| `src/server.rs` | TLS 리스너, `Semaphore` 연결 상한, `max_buf_size(16 KiB)`, 헤더 읽기 타임아웃 |
+| `src/state.rs` | `ScimStore` (persisted model), `StateSnapshot` (O(1) lookup index), privilege-reduction diff, `SessionTracker` (per-user `CancellationToken`) |
+| `src/kube.rs` | apiserver client: ServiceAccount token reload every 5 minutes, Secret GET/POST/PATCH/WATCH |
+| `src/sync.rs` | Secret watch loop (exponential backoff, full re-read on 410 or disconnect), group-commit writer with 409 retries |
+| `src/scim.rs` | SCIM `/Users`, `/Groups`, `ServiceProviderConfig`, `ResourceTypes`; pure functions, unit tested |
+| `src/oidc.rs` | Discovery and cached JWKS, RS256/ES256, forced refresh on unknown `kid` (at most every 30 s), hourly refresh |
+| `src/proxy.rs` | Header stripping and injection, streaming proxy, SPDY/WebSocket upgrade piping, session cancellation |
+| `src/server.rs` | TLS listener, `Semaphore` connection cap, `max_buf_size(16 KiB)`, header read timeout |
 
-## 빌드 / 배포
+## Build and deploy
 
 ```bash
 cargo test
 ```
 
 ```bash
-docker build -t scim-k8s-proxy:0.1.0 .
+docker build -t kiny:dev .
 ```
+
+Released images are published as `ghcr.io/sigee-min/kiny` (see [Releases](#ci-and-releases)).
+
+Create the TLS and SCIM token Secrets described at the top of `deploy/deployment.yaml`, then:
 
 ```bash
 kubectl apply -f deploy/rbac.yaml -f deploy/deployment.yaml
 ```
 
-`deploy/deployment.yaml` 상단 주석의 TLS Secret, SCIM 토큰 Secret을 먼저 만들어야 합니다. 상태 Secret은 `rbac.yaml`이 빈 값으로 미리 만들기 때문에 RBAC에 `create` 권한이 없습니다.
+`deploy/rbac.yaml` pre-creates the empty state Secret, so kiny's RBAC needs no `create` permission. It may only `get`, `watch`, `update` and `patch` that one Secret by name, and only `impersonate` users and groups.
 
-사용자 kubeconfig 예시([kubelogin](https://github.com/int128/kubelogin)):
+Example user kubeconfig with [kubelogin](https://github.com/int128/kubelogin):
 
 ```yaml
 users:
@@ -48,74 +73,98 @@ users:
       args: [oidc-login, get-token, --oidc-issuer-url=https://org.okta.com/oauth2/default, --oidc-client-id=kubernetes, --oidc-extra-scope=email]
 ```
 
-`server`에는 프록시 Service 주소를, `certificate-authority`에는 프록시 TLS 인증서의 CA를 넣습니다.
+Point the cluster's `server` at the kiny proxy Service and set `certificate-authority` to the CA of kiny's TLS certificate.
 
-## CI / 릴리즈
+## Configuration
 
-| 워크플로 | 트리거 | 하는 일 |
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `TLS_CERT_PATH` / `TLS_KEY_PATH` | yes | – | TLS certificate and key for both listeners |
+| `SCIM_BEARER_TOKEN` | yes¹ | – | Bearer token the IdP uses for SCIM (at least 16 characters) |
+| `SCIM_BEARER_TOKEN_FILE` | | – | Read the SCIM token from a file instead |
+| `OIDC_ISSUER_URL` | yes | – | e.g. `https://org.okta.com/oauth2/default` |
+| `OIDC_AUDIENCE` | yes | – | Expected JWT `aud` |
+| `OIDC_USERNAME_CLAIM` | | `email` | JWT claim matched against SCIM `userName` |
+| `OIDC_CA_PATH` | | system roots | CA bundle for an IdP with a private CA |
+| `STATE_SECRET_NAMESPACE` | yes | – | Namespace of the state Secret |
+| `STATE_SECRET_NAME` | | `scim-proxy-state` | Name of the state Secret |
+| `PROXY_LISTEN_ADDR` | | `0.0.0.0:8443` | Kubernetes proxy listener |
+| `SCIM_LISTEN_ADDR` | | `0.0.0.0:8444` | SCIM listener (also serves `/healthz`, `/readyz`) |
+| `K8S_API_URL` | | `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` | Upstream apiserver |
+| `SA_TOKEN_PATH` / `SA_CA_PATH` | | `/var/run/secrets/kubernetes.io/serviceaccount/{token,ca.crt}` | ServiceAccount credentials |
+| `IMPERSONATE_SYSTEM_AUTHENTICATED` | | `false` | Also send `Impersonate-Group: system:authenticated` (the apiserver normally adds it on its own) |
+| `MAX_CONNECTIONS` | | `256` | Concurrent connection cap per listener |
+| `STATE_WRITE_MAX_RETRIES` | | `3` | Retries per write batch after a 409 Conflict on the state Secret |
+
+¹ One of `SCIM_BEARER_TOKEN` or `SCIM_BEARER_TOKEN_FILE` is required.
+
+## SCIM support
+
+Implements the subset of RFC 7643/7644 that Okta and Entra ID provisioning use:
+
+- `GET/POST /scim/v2/Users`, `GET/PUT/PATCH/DELETE /scim/v2/Users/{id}`. Duplicate `userName` returns `409`.
+- `GET/POST /scim/v2/Groups`, `GET/PUT/PATCH/DELETE /scim/v2/Groups/{id}`. PATCH supports `add`, `remove` and `replace` with `path: "members"` and `members[value eq "..."]`.
+- Filters of the form `attr eq "value"` on `userName`, `displayName`, `externalId` and `id`; `startIndex`/`count` paging; `excludedAttributes=members`.
+- Entra ID quirks such as capitalised ops (`"Replace"`) and string booleans (`"False"`).
+- `ServiceProviderConfig` and `ResourceTypes`.
+
+## Design notes
+
+- **Header spoofing is impossible.** Every client `Impersonate-*` header (any case) and the client `Authorization` header are removed before kiny injects its own `Authorization: Bearer <SA token>`, `Impersonate-User` and one `Impersonate-Group` per SCIM group.
+- **Reserved names are blocked.** SCIM groups named `system:*` (e.g. `system:masters`) are never injected, and `system:*` usernames are rejected with 403. A mistake in IdP group naming can't grant cluster-admin.
+- **Unverified emails are rejected.** With the default `email` claim, tokens with `email_verified: false` are refused.
+- **Sessions end on any privilege reduction.** Live streams are cancelled when a user is deactivated, deleted or renamed, or loses any group.
+- **Writes use JSON merge `PATCH` with `metadata.resourceVersion`.** It gives the same 409 optimistic-locking semantics as `PUT`, without wiping labels or annotations set by Helm or other tools.
+- **One writer per replica with group commit.** SCIM changes queued while a PATCH is in flight go out together in the next PATCH. This prevents one replica from starving the other when both write continuously; retries use jittered backoff and re-read the Secret after the backoff.
+- **Health probes are only on the SCIM port.** `/healthz` (liveness) and `/readyz` (state and JWKS loaded) live there, because on `:8443` they would shadow the apiserver's own `/healthz`.
+
+## Verification
+
+Tested on a single-node kind cluster with 2 replicas and the `FROM scratch` image:
+
+| Check | Result |
+| --- | --- |
+| Memory: 500 users / 51 groups loaded, 20 concurrent `kubectl` requests × 3 plus live watch and exec | RSS **4.7 MB** idle, **5.6–6.0 MB** under load, **8.3 MB** peak (VmHWM, including bulk SCIM writes) |
+| Header spoofing: sent `Impersonate-Group: system:masters`, `impersonate-user: admin`, `IMPERSONATE-EXTRA-x` | apiserver saw only `alice@company.com`, `[k8s-dev-group, system:authenticated]` |
+| Instant revocation: `exec`, `get -w`, `logs -f` open via pod B; `PATCH active=false` sent to pod A | Pod B closed all three streams **~85 ms** after the PATCH started; later requests get 403 |
+| HA propagation: group removal via pod A, read via pod B | Visible on the first read after the PATCH (170 ms including the PATCH) |
+| Restart: both pods force-deleted | Both new pods loaded `500 users, 51 groups` with the same permissions |
+| Concurrent writes: 8 parallel SCIM writers across both pods, ~550 writes | 33 conflicts absorbed by retries; 2 transient 503s handled by client retry |
+
+When both replicas write continuously, the default of 3 retries occasionally returns `503`. Okta and Entra ID retry 5xx responses, so provisioning still completes; if large bulk syncs are frequent, set `STATE_WRITE_MAX_RETRIES` to 5–8.
+
+## Limitations
+
+- No TLS certificate hot reload; rotate certificates with a rolling restart.
+- A Secret holds at most 1 MiB, which fits roughly 3,000 users with the current schema (500 users with names and emails take 165 KB).
+- SCIM filters support only `attr eq "value"`, which is enough for Okta and Entra ID provisioning.
+
+## CI and releases
+
+| Workflow | Trigger | What it does |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | `main` push, PR, 릴리즈에서 재사용 | `cargo fmt --check`, `clippy -D warnings`, `cargo test`, 이미지 빌드(push 없음) |
-| `.github/workflows/release.yml` | **수동** (`workflow_dispatch`) | 검증 → CI → amd64/arm64 네이티브 빌드 → GHCR 멀티아키 이미지 → `vX.Y.Z` 태그 + GitHub Release |
+| `.github/workflows/ci.yml` | push to `main`, pull requests, reused by releases | `cargo fmt --check`, `clippy -D warnings`, `cargo test`, image build (no push) |
+| `.github/workflows/release.yml` | **manual** (`workflow_dispatch`) | validate → CI → native amd64/arm64 builds → multi-arch image on GHCR → `vX.Y.Z` tag and GitHub Release |
 
-릴리즈 절차:
+To release:
 
-1. `Cargo.toml`의 `version`을 올리고(`cargo check`로 `Cargo.lock`도 갱신) `main`에 머지합니다.
-2. GitHub → Actions → **Release** → Run workflow에서 `version`(예: `0.2.0`)을 입력합니다. `:latest`를 옮기지 않으려면 체크를 끕니다.
+1. Bump `version` in `Cargo.toml` (run `cargo check` to update `Cargo.lock`) and merge to `main`.
+2. In GitHub, open Actions → **Release** → Run workflow and enter the version (e.g. `0.2.0`). Untick `latest` to leave `:latest` where it is.
 
 ```bash
 gh workflow run release.yml -f version=0.2.0
 ```
 
-워크플로가 막는 경우: `main`이 아닌 브랜치에서 실행, semver가 아닌 입력, `Cargo.toml`과 다른 버전, 이미 있는 태그.
+The workflow refuses to run from a branch other than `main`, with a non-semver version, with a version that differs from `Cargo.toml`, or when the tag already exists.
 
-결과물:
-- `ghcr.io/sigee-min/scim-k8s-proxy:X.Y.Z`, `:X.Y`, `:latest` (linux/amd64 + linux/arm64, buildx provenance 포함)
-- 프리릴리즈(`1.0.0-rc.1`)는 `:X.Y.Z-rc.1` 태그만 붙고 GitHub Release에 prerelease로 표시됩니다.
-- Release 자산: `scim-k8s-proxy-linux-{amd64,arm64}` 정적 바이너리와 `SHA256SUMS`, 이미지 digest가 담긴 릴리즈 노트
+Each release produces:
 
-Dependabot이 cargo, GitHub Actions, Docker 베이스 이미지 업데이트를 주 1회 PR로 올립니다.
+- `ghcr.io/sigee-min/kiny:X.Y.Z`, `:X.Y` and `:latest` for linux/amd64 and linux/arm64, with buildx provenance.
+- For pre-releases (e.g. `1.0.0-rc.1`), only the `:X.Y.Z-rc.1` tag, and the GitHub Release is marked as a prerelease.
+- Release assets: static `scim-k8s-proxy-linux-{amd64,arm64}` binaries, `SHA256SUMS`, and release notes with the image digest.
 
-## 환경변수
+Dependabot opens weekly update PRs for Cargo, GitHub Actions and the Docker base image.
 
-설계서 6.1의 변수는 모두 그대로 지원합니다. 아래는 추가된 변수입니다(전부 선택).
+## License
 
-| 변수 | 기본값 | 설명 |
-| --- | --- | --- |
-| `SCIM_BEARER_TOKEN_FILE` | – | 파일에서 SCIM 토큰 읽기(`SCIM_BEARER_TOKEN` 대신). 16자 이상 필요 |
-| `OIDC_CA_PATH` | 시스템 CA | 사설 CA를 쓰는 IdP용 |
-| `K8S_API_URL` | `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` | 업스트림 apiserver |
-| `SA_TOKEN_PATH` / `SA_CA_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/{token,ca.crt}` | |
-| `IMPERSONATE_SYSTEM_AUTHENTICATED` | `false` | `Impersonate-Group: system:authenticated` 추가. apiserver가 이미 자동으로 붙여 주므로 보통 필요 없음 |
-| `MAX_CONNECTIONS` | `256` | 리스너별 동시 연결 상한 |
-| `STATE_WRITE_MAX_RETRIES` | `3` | 409 Conflict 발생 시 쓰기 배치 재시도 횟수 |
-
-## 설계서와 다르게 구현한 부분
-
-1. **Secret 쓰기는 `PUT` 대신 `resourceVersion`을 담은 JSON merge `PATCH`** – 409 기반 낙관적 락 의미는 같지만, Helm 등이 붙인 label/annotation을 덮어쓰지 않습니다.
-2. **레플리카마다 단일 writer + 그룹 커밋** – PATCH가 진행 중일 때 들어온 SCIM 변경들을 다음 PATCH 한 번에 모아 씁니다. 두 레플리카가 동시에 계속 쓰는 상황에서 방금 쓴 쪽이 계속 이기고 다른 쪽이 굶는 현상을 실측해서 넣었습니다. 재시도 사이에는 jitter 백오프를 두고, 백오프 *후에* Secret을 다시 읽습니다.
-3. **세션 종료 조건 확대** – 비활성화·삭제뿐 아니라 `userName` 변경이나 **그룹 하나라도 빠질 때**도 활성 스트림을 끊습니다(권한 축소를 즉시 반영).
-4. **`system:` 접두사 차단** – SCIM 그룹명이 `system:masters` 같은 예약 그룹이면 주입하지 않고, `system:`으로 시작하는 username은 403으로 거절합니다. IdP 쪽 그룹명 실수로 cluster-admin이 되는 것을 막습니다.
-5. **`email_verified: false` 거절** – 기본 클레임이 `email`일 때 적용됩니다.
-6. **헬스체크는 SCIM 포트(8444)에만 있음** – 8443의 `/healthz`는 apiserver의 `/healthz`와 겹치기 때문입니다.
-7. PEM 파싱은 deprecated된 `rustls-pemfile` 대신 `rustls-pki-types`를 사용합니다. 암호 provider는 musl 정적 빌드에 cmake/clang이 필요 없는 `ring`입니다.
-8. `GET /Groups/{id}`, `ServiceProviderConfig`, `ResourceTypes`, `id`/`externalId` 필터, `excludedAttributes=members`, Entra의 `"True"`/`"False"` 문자열 boolean처럼 IdP 연동에 실제로 필요한 것들을 추가했습니다.
-
-## 검증 결과 (kind 단일 노드, replicas 2, 이미지 `FROM scratch`)
-
-| 항목 | 결과 |
-| --- | --- |
-| 메모리: 500 유저 / 51 그룹 로드, 20개 동시 `kubectl` × 3회 + 활성 watch·exec | RSS 유휴 **4.7 MB**, 부하 중 **5.6–6.0 MB**, 최대(VmHWM, 대량 SCIM 쓰기 포함) **8.3 MB** |
-| 헤더 스푸핑: `Impersonate-Group: system:masters`, `impersonate-user: admin`, `IMPERSONATE-EXTRA-x` 전송 | apiserver가 본 신원: `alice@company.com`, `[k8s-dev-group, system:authenticated]` |
-| 즉시 차단: Pod B 경유 `exec`·`get -w`·`logs -f` 활성 중 Pod A로 `PATCH active=false` | Pod B가 PATCH 시작 **~85 ms 후** 세 스트림을 종료(curl이 200을 받기 전). 이후 요청은 403 |
-| HA 전파: Pod A로 그룹 제거 PATCH → Pod B로 즉시 조회 | PATCH 직후 첫 조회부터 반영됨(PATCH 포함 170 ms) |
-| 재기동: 두 Pod 강제 삭제 | 새 Pod 둘 다 `500 users, 51 groups`를 로드했고 권한도 그대로 |
-| 동시 쓰기: 8개 병렬 SCIM writer를 두 Pod에 분산, ~550회 쓰기 | 409 충돌 33회는 재시도로 흡수, 일시적 503 2회는 클라이언트 재시도로 처리 |
-| 단위 테스트 | 18개 통과 (`cargo test`) |
-
-참고: 두 레플리카가 동시에 계속 쓰는 상황에서는 기본 재시도 3회로 가끔 `503`이 나갑니다. Okta와 Entra ID는 5xx를 재시도하므로 정상 동작에는 지장이 없지만, 초기 대량 동기화가 잦다면 `STATE_WRITE_MAX_RETRIES`를 5–8로 올리면 됩니다.
-
-## 남은 한계
-
-- TLS 인증서 핫 리로드는 없습니다(교체 시 롤링 재시작).
-- Secret 하나의 최대 크기는 1 MiB입니다. 현재 스키마 기준 사용자 약 3,000명까지 수용합니다(500명에 이름·이메일 포함 165 KB).
-- SCIM 필터는 `attr eq "value"`만 지원합니다(Okta/Entra 프로비저닝에는 충분).
+Licensed under the [Apache License, Version 2.0](LICENSE).

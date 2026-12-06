@@ -32,7 +32,7 @@ spec:
             matchLabels: {app: scim-k8s-proxy}
       containers:
         - name: proxy
-          image: ghcr.io/sigee-min/scim-k8s-proxy:0.1.0
+          image: ghcr.io/sigee-min/kiny:0.1.0
           ports:
             - {name: k8s-proxy, containerPort: 8443}
             - {name: scim, containerPort: 8444}

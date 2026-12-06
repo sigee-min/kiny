@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2021"
 description = "Ultra-light SCIM 2.0 server + Kubernetes impersonation proxy"
 publish = false
-repository = "https://github.com/sigee-min/scim-k8s-proxy"
+repository = "https://github.com/sigee-min/kiny"
+license = "Apache-2.0"
 
 [dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }
