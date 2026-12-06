@@ -11,9 +11,9 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::app::Shared;
-use crate::kube::{decode_secret, PatchOutcome};
+use crate::kube::{decode_secret, MetaOnly, PatchOutcome};
 use crate::scim::ScimError;
-use crate::state::ScimStore;
+use crate::state::{rv_is_newer, ScimStore};
 use crate::util::{err, Result};
 use crate::{error, info, warn};
 
@@ -22,10 +22,12 @@ const MAX_BATCH: usize = 64;
 const WRITE_QUEUE: usize = 256;
 
 #[derive(Deserialize)]
-struct WatchEvent {
-    #[serde(rename = "type")]
-    kind: String,
-    object: serde_json::Value,
+struct WatchEvent<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: &'a str,
+    /// Kept unparsed until we know the event is worth decoding.
+    #[serde(borrow)]
+    object: &'a serde_json::value::RawValue,
 }
 
 /// Background task: keep `shared.snapshot` in sync with the Secret.
@@ -82,10 +84,15 @@ async fn load_and_watch(shared: &Shared) -> Result<()> {
                     continue;
                 }
                 let ev: WatchEvent = serde_json::from_slice(line)?;
-                handle_event(shared, ev, &mut rv)?;
+                handle_event(shared, ev, &mut rv).await?;
             }
             if buf.len() > MAX_LINE {
                 return Err(err("watch event too large"));
+            }
+            // A large event leaves a large buffer behind; don't keep it
+            // for the rest of the watch window.
+            if buf.is_empty() && buf.capacity() > 64 * 1024 {
+                buf = BytesMut::new();
             }
         }
         // Clean end of a watch window (timeoutSeconds): continue from rv.
@@ -95,20 +102,29 @@ async fn load_and_watch(shared: &Shared) -> Result<()> {
     }
 }
 
-fn handle_event(shared: &Shared, ev: WatchEvent, rv: &mut String) -> Result<()> {
-    match ev.kind.as_str() {
+async fn handle_event(shared: &Shared, ev: WatchEvent<'_>, rv: &mut String) -> Result<()> {
+    let obj = ev.object.get().as_bytes();
+    match ev.kind {
         "ADDED" | "MODIFIED" => {
-            let (store, new_rv) = decode_secret(ev.object)?;
-            *rv = new_rv.clone();
-            shared.apply_state(store, new_rv);
+            let new_rv = serde_json::from_slice::<MetaOnly>(obj)?
+                .metadata
+                .resource_version;
+            // The echo of our own write (already applied by the writer) and
+            // other stale events are not decoded at all.
+            let newer = || rv_is_newer(&new_rv, &shared.snapshot.load().resource_version);
+            if newer() {
+                let _gate = shared.write_gate.lock().await;
+                if newer() {
+                    let (store, new_rv) = decode_secret(obj)?;
+                    shared.apply_state(store, new_rv);
+                }
+            }
+            *rv = new_rv;
         }
         "BOOKMARK" => {
-            if let Some(v) = ev
-                .object
-                .pointer("/metadata/resourceVersion")
-                .and_then(|v| v.as_str())
-            {
-                *rv = v.to_owned();
+            let m: MetaOnly = serde_json::from_slice(obj)?;
+            if !m.metadata.resource_version.is_empty() {
+                *rv = m.metadata.resource_version;
             }
         }
         "DELETED" => {
@@ -116,12 +132,9 @@ fn handle_event(shared: &Shared, ev: WatchEvent, rv: &mut String) -> Result<()> 
             return Err(err("secret deleted"));
         }
         "ERROR" => {
-            let code = ev.object.get("code").and_then(|c| c.as_u64()).unwrap_or(0);
-            let msg = ev
-                .object
-                .get("message")
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
+            let v: Value = serde_json::from_slice(obj)?;
+            let code = v.get("code").and_then(|c| c.as_u64()).unwrap_or(0);
+            let msg = v.get("message").and_then(|c| c.as_str()).unwrap_or("");
             return Err(err(format!("watch error {code}: {msg}")));
         }
         other => warn!("unknown watch event type {other}"),
@@ -217,12 +230,15 @@ async fn commit(shared: &Shared, batch: &mut [WriteReq]) -> Vec<Result<Value, Sc
                 }
             }
         }
+        let gate = shared.write_gate.lock().await;
         match shared.kube.patch_secret(&next, &rv).await {
-            Ok(PatchOutcome::Updated(stored, new_rv)) => {
-                shared.apply_state(stored, new_rv);
+            Ok(PatchOutcome::Updated(new_rv)) => {
+                // The apiserver stored exactly `next`: no need to decode it back.
+                shared.apply_state(next, new_rv);
                 return results;
             }
             Ok(PatchOutcome::Conflict) => {
+                drop(gate);
                 info!("state write conflict at rv {rv} ({n} ops); re-reading");
                 // Back off *before* re-reading so the precondition we send
                 // next is as fresh as possible; jitter de-syncs replicas.

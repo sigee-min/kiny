@@ -2,6 +2,8 @@
 //! Kubernetes impersonation proxy, with state kept in a single Secret.
 
 mod app;
+#[cfg(test)]
+mod bench;
 mod config;
 mod kube;
 mod oidc;
@@ -44,7 +46,7 @@ async fn run() -> Result<()> {
     let oidc = Oidc::new(&cfg)?;
     let tls = server::tls_config(&cfg.tls_cert_path, &cfg.tls_key_path)?;
     let (writer_tx, writer_rx) = sync::write_channel();
-    let shared = Arc::new(Shared::new(cfg.clone(), kube.clone(), oidc, writer_tx));
+    let shared = Arc::new(Shared::new(cfg.clone(), kube.clone(), oidc, writer_tx)?);
 
     tokio::spawn(kube.token_reload_loop());
     tokio::spawn(sync::run_watcher(shared.clone()));

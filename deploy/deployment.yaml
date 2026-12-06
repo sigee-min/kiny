@@ -56,7 +56,9 @@ spec:
             periodSeconds: 2
           resources:
             requests: {memory: 4Mi, cpu: 10m}
-            limits: {memory: 16Mi, cpu: 100m}
+            # ~1.6 KB per user at rest, up to ~2x while a state change is
+            # decoded; 32Mi covers a full 1 MiB state Secret (~8,000 users).
+            limits: {memory: 32Mi, cpu: 100m}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

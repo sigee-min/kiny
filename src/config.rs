@@ -114,7 +114,7 @@ impl Config {
 
         let group_prefix = std::env::var("IMPERSONATE_GROUP_PREFIX").unwrap_or_default();
         if group_prefix.chars().any(char::is_control)
-            || crate::proxy::reserved(&format!("{group_prefix}x"))
+            || crate::state::reserved(&format!("{group_prefix}x"))
         {
             return Err(err(
                 "IMPERSONATE_GROUP_PREFIX must not be a reserved prefix",

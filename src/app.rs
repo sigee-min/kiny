@@ -9,7 +9,10 @@ use crate::config::Config;
 use crate::info;
 use crate::kube::KubeClient;
 use crate::oidc::Oidc;
-use crate::state::{revoked_users, rv_is_newer, ScimStore, SessionTracker, StateSnapshot};
+use crate::proxy::Upstream;
+use crate::state::{
+    revoked_users, rv_is_newer, IdentityCfg, ScimStore, SessionTracker, StateSnapshot,
+};
 
 pub struct Shared {
     pub cfg: Config,
@@ -17,7 +20,13 @@ pub struct Shared {
     pub sessions: SessionTracker,
     pub kube: Arc<KubeClient>,
     pub oidc: Oidc,
+    pub upstream: Upstream,
+    pub identity: IdentityCfg,
     pub state_loaded: AtomicBool,
+    /// Held by the writer from sending a PATCH until its result is applied.
+    /// The watcher takes it before decoding an event, so the echo of our
+    /// own write is recognised (same resourceVersion) instead of decoded.
+    pub write_gate: tokio::sync::Mutex<()>,
     /// Queue to this replica's single writer task (see `sync::run_writer`).
     /// Cross-replica safety comes from the resourceVersion precondition.
     pub writer: tokio::sync::mpsc::Sender<crate::sync::WriteReq>,
@@ -29,16 +38,24 @@ impl Shared {
         kube: Arc<KubeClient>,
         oidc: Oidc,
         writer: tokio::sync::mpsc::Sender<crate::sync::WriteReq>,
-    ) -> Self {
-        Shared {
+    ) -> crate::util::Result<Self> {
+        let upstream = Upstream::parse(&cfg.k8s_api_url).map_err(crate::util::err)?;
+        let identity = IdentityCfg {
+            group_prefix: cfg.group_prefix.clone(),
+            system_authenticated: cfg.impersonate_system_authenticated,
+        };
+        Ok(Shared {
             cfg,
+            upstream,
+            identity,
             snapshot: ArcSwap::from_pointee(StateSnapshot::default()),
             sessions: SessionTracker::default(),
             kube,
             oidc,
             state_loaded: AtomicBool::new(false),
+            write_gate: tokio::sync::Mutex::new(()),
             writer,
-        }
+        })
     }
 
     pub fn ready(&self) -> bool {
@@ -47,13 +64,19 @@ impl Shared {
 
     /// Install a new state if it is newer than the current one, then cancel
     /// live sessions of users who lost access. Returns whether it applied.
-    pub fn apply_state(&self, store: ScimStore, resource_version: String) -> bool {
+    pub fn apply_state(&self, mut store: ScimStore, resource_version: String) -> bool {
         let old = self.snapshot.load_full();
         let first = !self.state_loaded.load(Ordering::Acquire);
         if !first && !rv_is_newer(&resource_version, &old.resource_version) {
             return false;
         }
-        let new = Arc::new(StateSnapshot::build(store, resource_version));
+        store.share_with(&old.raw);
+        let new = Arc::new(StateSnapshot::build_from(
+            Some(&old),
+            store,
+            resource_version,
+            &self.identity,
+        ));
         self.snapshot.store(new.clone());
         for user_id in revoked_users(&old, &new) {
             if self.sessions.revoke(&user_id) {

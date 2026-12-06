@@ -7,7 +7,7 @@ An ultra-light SCIM 2.0 server and Kubernetes impersonation proxy.
 
 kiny receives SCIM 2.0 provisioning events from your IdP (Okta, Entra ID, …), keeps users and groups in a single Kubernetes `Secret`, authenticates `kubectl` requests with OIDC, and forwards them to `kube-apiserver` with `Impersonate-*` headers.
 
-- Single-threaded tokio, HTTP/1.1, rustls (ring), no OpenSSL. The `FROM scratch` image is **3.5 MB**; RSS is **2 MB** idle and stays **under 10 MB** at the connection cap.
+- Single-threaded tokio, HTTP/1.1, rustls (ring), no OpenSSL. The `FROM scratch` image is **3.7 MB**; RSS is **2 MB** idle, **4 MB** with 1,000 users and **under 10 MB** with 6,000.
 - Management plane (SCIM, `:8444`) and data plane (Kubernetes proxy, `:8443`) listen on separate ports, so each can have its own `NetworkPolicy`.
 - No database, PVC or Redis. State lives in one `Secret`: written with optimistic locking and synchronised across replicas with a watch.
 - Deprovisioning takes effect immediately: when a user is deactivated, deleted or loses a group, their open `exec`, `attach`, `port-forward`, `watch` and `logs -f` streams are cut on every replica.
@@ -33,13 +33,14 @@ kiny receives SCIM 2.0 provisioning events from your IdP (Okta, Entra ID, …), 
 
 | File | Responsibility |
 | --- | --- |
-| `src/state.rs` | `ScimStore` (persisted model), `StateSnapshot` (O(1) lookup index), privilege-reduction diff, `SessionTracker` (per-user `CancellationToken`) |
-| `src/kube.rs` | apiserver client: ServiceAccount token reload every 5 minutes, Secret GET/POST/PATCH/WATCH |
+| `src/state.rs` | `ScimStore` (persisted model, shared `Arc` records), `StateSnapshot` (O(1) lookup index with pre-rendered headers), privilege-reduction diff, `SessionTracker` (one `CancellationToken` per user) |
+| `src/kube.rs` | apiserver client: ServiceAccount token reload every 5 minutes, Secret GET/POST/PATCH/WATCH, gzip state encoding |
 | `src/sync.rs` | Secret watch loop (exponential backoff, full re-read on 410 or disconnect), group-commit writer with 409 retries |
 | `src/scim.rs` | SCIM `/Users`, `/Groups`, `ServiceProviderConfig`, `ResourceTypes`; pure functions, unit tested |
 | `src/oidc.rs` | Discovery and cached JWKS, RS256/ES256, forced refresh on unknown `kid` (at most every 30 s), hourly refresh, verified-token cache |
 | `src/proxy.rs` | Header stripping and injection, streaming proxy, SPDY/WebSocket upgrade piping, session cancellation |
 | `src/server.rs` | TLS listener, global and per-IP connection caps, handshake/header/write-stall timeouts, `max_buf_size(16 KiB)` |
+| `src/bench.rs` | Allocation-counting benchmarks for the request, write and reload paths (`cargo test --release bench -- --ignored --nocapture --test-threads=1`) |
 
 ## Build and deploy
 
@@ -124,6 +125,7 @@ Implements the subset of RFC 7643/7644 that Okta and Entra ID provisioning use:
 - **Watches can't silently die.** Watch windows are 60 s, a stream silent for 75 s is restarted, apiserver calls time out after 15 s, and connections use TCP keepalive.
 - **Writes use JSON merge `PATCH` with `metadata.resourceVersion`.** It gives the same 409 optimistic-locking semantics as `PUT`, without wiping labels or annotations set by Helm or other tools.
 - **One writer per replica with group commit.** SCIM changes queued while a PATCH is in flight go out together in the next PATCH. This prevents one replica from starving the other when both write continuously; retries use jittered backoff and re-read the Secret after the backoff.
+- **The state is small on disk and in memory.** The Secret holds gzip-compressed JSON (plain JSON from older versions is still read; decompression is capped at 64 MiB). In memory, ids, names and unchanged records are shared `Arc`s, and each user's `Impersonate-*` header values are rendered once per state change, so a proxied request only looks up the user and bumps reference counts (about 1 µs and 3 allocations from lookup to upstream URI, down from 1.5 µs and 28). A write sends the state it computed and reads back only the new `resourceVersion`; a replica's own write echoed by the watch is recognised and not decoded again.
 - **Health probes are only on the SCIM port.** `/healthz` (liveness) and `/readyz` (state and JWKS loaded) live there, because on `:8443` they would shadow the apiserver's own `/healthz`.
 
 ## Verification
@@ -134,13 +136,15 @@ Tested on a single-node kind cluster with 2 replicas and the `FROM scratch` imag
 | --- | --- |
 | Memory: 500 users / 51 groups loaded, 20 concurrent `kubectl` requests × 3 plus live watch and exec | RSS **4.7 MB** idle, **5.6–6.0 MB** under load, **8.3 MB** peak (VmHWM, including bulk SCIM writes) |
 | Memory per connection: 128 idle authenticated TLS keep-alive connections | **5.9 MB** RSS (about 30 KB per connection) |
+| State scale, same data on both builds: 1,000 users with name and email, 60 groups × 50 members | Secret **121 KB** (was 479 KB), RSS **4.2 MB** (was 8.0 MB), peak **5.4 MB** (was 16.9 MB), SCIM `PATCH` **98 ms** (was 292 ms) at the 100m CPU limit |
+| State scale: 6,000 users, 60 groups × 300 members (random UUIDs) | Secret **765 KB**; RSS **9.5 MB**, peak **19 MB** while a change is decoded; SCIM `PATCH` 0.2–0.6 s at the 100m CPU limit. The previous build was OOM-killed at the 16Mi limit around 1,300 users |
 | CPU: 20 keep-alive clients listing pods for 20 s at the 100m CPU limit | **0.33 ms** CPU per proxied request, 302 req/s, 0 errors (`opt-level = "s"`; `"z"` used 0.53 ms per request for a 0.14 MB smaller image) |
 | Token attacks: `alg: none`, HS256 signed with the JWKS, tampered payload, expired, wrong `aud`, `email_verified` false or missing | all `401` |
 | Identity attacks: Kelvin-sign look-alike of a provisioned user, `SYSTEM:` claim, groups `system:masters`, `kubeadm:cluster-admins`, CRLF in `userName` | separate unprivileged user, `403`, groups never injected, SCIM `400` |
 | Request smuggling: `Content-Length` + `Transfer-Encoding`, obfuscated `Transfer-Encoding`, obs-fold header continuation, 32 KB header | `400`, `400`, `400`, `431` |
 | Connection exhaustion: 300 raw TCP sockets from one pod; pipelining without reading | 64 accepted and dropped after 5 s, other clients served in 9 ms; stalled connection closed at 60 s |
 | Header spoofing: sent `Impersonate-Group: system:masters`, `impersonate-user: admin`, `IMPERSONATE-EXTRA-x` | apiserver saw only `alice@company.com`, `[k8s-dev-group, system:authenticated]` |
-| Instant revocation: `exec`, `get -w`, `logs -f` open via pod B; `PATCH active=false` sent to pod A | Pod B closed all three streams **~85 ms** after the PATCH started (a lone watch: **12 ms**); later requests get 403 |
+| Instant revocation: `exec`, `get -w`, `logs -f` open via pod B; `PATCH active=false` sent to pod A | Pod B closed all three streams **~85 ms** after the PATCH started (a lone watch: **10–50 ms**); later requests get 403 |
 | HA propagation: group removal via pod A, read via pod B | Visible on the first read after the PATCH (170 ms including the PATCH) |
 | Restart: both pods force-deleted | Both new pods loaded `500 users, 51 groups` with the same permissions |
 | Concurrent writes: 8 parallel SCIM writers across both pods, ~550 writes | 33 conflicts absorbed by retries; 2 transient 503s handled by client retry |
@@ -150,7 +154,7 @@ When both replicas write continuously, the default of 3 retries occasionally ret
 ## Limitations
 
 - No TLS certificate hot reload; rotate certificates with a rolling restart.
-- A Secret holds at most 1 MiB, which fits roughly 3,000 users with the current schema (500 users with names and emails take 165 KB).
+- A Secret holds at most 1 MiB. Compressed, that fits roughly 8,000 users with names, emails and three group memberships each (6,000 such users take 765 KB). Every change rewrites the whole state, so SCIM write latency grows with its size under a tight CPU limit.
 - SCIM filters support only `attr eq "value"`, which is enough for Okta and Entra ID provisioning.
 - `MAX_CONNECTIONS_PER_IP` counts the source IP kiny sees. Behind SNAT (e.g. a `LoadBalancer` with `externalTrafficPolicy: Cluster`), many users share one IP; use `externalTrafficPolicy: Local` or raise the limit.
 - resourceVersions are compared numerically. After an etcd restore that rewinds them, restart kiny so it reloads the Secret.
