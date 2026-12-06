@@ -30,6 +30,10 @@ const MAX_SECRET_BYTES: usize = 4 << 20;
 /// Bound on the decompressed state (guards against a corrupted or
 /// hostile Secret inflating without limit).
 const MAX_STATE_BYTES: u64 = 64 << 20;
+/// Plain JSON is kept while it fits in a Secret (1 MiB of data), so
+/// versions that only read plain JSON keep working during a rollout; only
+/// a state they could never have stored is compressed.
+const PLAIN_MAX: usize = 1_000_000;
 /// Fastest deflate: real SCIM state (random UUIDs) still shrinks ~3.5x,
 /// and level 3 cost 2.5x the CPU per write for 6% less.
 const GZIP_LEVEL: u32 = 1;
@@ -158,10 +162,7 @@ pub fn decode_secret(json: &[u8]) -> Result<(ScimStore, String)> {
     Ok((store, s.metadata.resource_version))
 }
 
-/// The state is stored gzip-compressed (a Secret holds at most 1 MiB).
-/// Plain JSON from earlier versions is still read. Versions that only know
-/// plain JSON fail to parse the compressed form and stay not-ready, so a
-/// mixed-version rollout fails closed instead of seeing an empty state.
+/// Reads plain JSON or gzip-compressed JSON (see `encode_state`).
 pub fn decode_state(bytes: &[u8]) -> Result<ScimStore> {
     use std::io::Read;
     if !bytes.starts_with(&[0x1f, 0x8b]) {
@@ -183,14 +184,30 @@ pub fn decode_state(bytes: &[u8]) -> Result<ScimStore> {
 
 /// Serialise through the compressor in 16 KiB chunks: the uncompressed
 /// JSON is never held whole.
+/// Plain JSON while it fits in a Secret, gzip beyond that. A state that
+/// `decode_state` would refuse (over `MAX_STATE_BYTES` uncompressed) is
+/// rejected here, before anything is written.
 pub fn encode_state(store: &ScimStore) -> Result<Vec<u8>> {
-    let gz = flate2::write::GzEncoder::new(
-        Vec::with_capacity(64 * 1024),
+    encode_state_with(store, PLAIN_MAX, MAX_STATE_BYTES)
+}
+
+fn encode_state_with(store: &ScimStore, plain_max: usize, max: u64) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let json = serde_json::to_vec(store)?;
+    if json.len() as u64 > max {
+        return Err(err(format!(
+            "state would be {} bytes uncompressed (limit {max})",
+            json.len()
+        )));
+    }
+    if json.len() <= plain_max {
+        return Ok(json);
+    }
+    let mut gz = flate2::write::GzEncoder::new(
+        Vec::with_capacity(json.len() / 3),
         flate2::Compression::new(GZIP_LEVEL),
     );
-    let mut w = std::io::BufWriter::with_capacity(16 * 1024, gz);
-    serde_json::to_writer(&mut w, store)?;
-    let gz = w.into_inner().map_err(|e| err(e.to_string()))?;
+    gz.write_all(&json)?;
     Ok(gz.finish()?)
 }
 
@@ -409,11 +426,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn small_state_stays_plain_large_state_is_bounded() {
+        let mut s = ScimStore::default();
+        crate::scim::create_user(&mut s, &serde_json::json!({"userName": "a@x.com"}), "u1")
+            .unwrap();
+        let plain = encode_state(&s).unwrap();
+        assert_eq!(plain, serde_json::to_vec(&s).unwrap());
+        let len = plain.len();
+        assert!(encode_state_with(&s, len, len as u64).is_ok());
+        assert!(encode_state_with(&s, len, len as u64 - 1).is_err());
+    }
+
+    #[test]
     fn state_roundtrips_compressed_and_reads_plain_json() {
         let mut s = ScimStore::default();
         crate::scim::create_user(&mut s, &serde_json::json!({"userName": "a@x.com"}), "u1")
             .unwrap();
-        let gz = encode_state(&s).unwrap();
+        let gz = encode_state_with(&s, 0, MAX_STATE_BYTES).unwrap();
         assert_eq!(&gz[..2], &[0x1f, 0x8b]);
         assert_eq!(decode_state(&gz).unwrap(), s);
         assert_eq!(decode_state(&serde_json::to_vec(&s).unwrap()).unwrap(), s);

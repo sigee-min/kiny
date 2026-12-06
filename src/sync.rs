@@ -115,7 +115,13 @@ async fn handle_event(shared: &Shared, ev: WatchEvent<'_>, rv: &mut String) -> R
             if newer() {
                 let _gate = shared.write_gate.lock().await;
                 if newer() {
-                    let (store, new_rv) = decode_secret(obj)?;
+                    let (store, new_rv) = match decode_secret(obj) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            shared.state_unreadable();
+                            return Err(e);
+                        }
+                    };
                     shared.apply_state(store, new_rv);
                 }
             }

@@ -62,6 +62,17 @@ impl Shared {
         self.state_loaded.load(Ordering::Acquire) && self.oidc.ready()
     }
 
+    /// A newer state exists that this replica can't decode (a format from a
+    /// later version, or corruption). Serving the last snapshot could keep a
+    /// revoked user authorised, so fail closed: not ready (proxy and SCIM
+    /// answer 503) and every live session cancelled, until a state loads.
+    pub fn state_unreadable(&self) {
+        if self.state_loaded.swap(false, Ordering::AcqRel) {
+            let n = self.sessions.revoke_all();
+            crate::error!("state Secret unreadable: not ready, {n} live sessions terminated");
+        }
+    }
+
     /// Install a new state if it is newer than the current one, then cancel
     /// live sessions of users who lost access. Returns whether it applied.
     pub fn apply_state(&self, mut store: ScimStore, resource_version: String) -> bool {

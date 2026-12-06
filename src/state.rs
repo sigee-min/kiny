@@ -388,6 +388,16 @@ impl SessionTracker {
         t
     }
 
+    /// Cancel every live session (used when the state can't be read).
+    pub fn revoke_all(&self) -> usize {
+        let mut m = self.parents.lock().unwrap_or_else(|p| p.into_inner());
+        let n = m.len();
+        for (_, t) in m.drain() {
+            t.cancel();
+        }
+        n
+    }
+
     pub fn revoke(&self, user_id: &str) -> bool {
         let mut m = self.parents.lock().unwrap_or_else(|p| p.into_inner());
         match m.remove(user_id) {
