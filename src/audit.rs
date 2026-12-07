@@ -84,8 +84,10 @@ impl Audit {
                     };
                 }
                 if let Err(e) = out.write_all(&batch).and_then(|()| out.flush()) {
-                    // Ends the thread and closes the queue: from here on
-                    // requests are refused instead of going unrecorded.
+                    // From here on requests are refused instead of going
+                    // unrecorded. Closed before anyone waiting for a flush
+                    // is let go, so they can't slip in another request.
+                    rx.close();
                     crate::error!("audit log: {e}");
                     return;
                 }

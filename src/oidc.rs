@@ -8,8 +8,11 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hyper::{header, Request};
+use jsonwebtoken::crypto::{CryptoProvider, JwtVerifier, KeyUtils};
+use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk};
-use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use jsonwebtoken::{Algorithm, DecodingKey, DecodingKeyKind, Validation};
+use ring::signature as sig;
 use serde_json::{Map, Value};
 
 use crate::config::Config;
@@ -26,6 +29,41 @@ struct Key {
     kid: Option<String>,
     alg: Algorithm,
     key: DecodingKey,
+}
+
+/// Signature checks with `ring`, which TLS uses too. `jsonwebtoken` brings no
+/// cryptography of its own and panics on the first token without this.
+static CRYPTO: CryptoProvider = CryptoProvider {
+    signer_factory: |_, _| Err(ErrorKind::InvalidAlgorithm.into()),
+    verifier_factory: |alg, key| match (alg, key.kind()) {
+        (Algorithm::RS256, DecodingKeyKind::RsaModulusExponent { .. })
+        | (Algorithm::ES256, DecodingKeyKind::SecretOrDer(_)) => {
+            Ok(Box::new(RingVerifier(*alg, key.clone())))
+        }
+        _ => Err(ErrorKind::InvalidAlgorithm.into()),
+    },
+    key_utils: KeyUtils::new_unimplemented(),
+};
+
+struct RingVerifier(Algorithm, DecodingKey);
+
+impl signature::Verifier<Vec<u8>> for RingVerifier {
+    fn verify(&self, msg: &[u8], s: &Vec<u8>) -> Result<(), signature::Error> {
+        match self.1.kind() {
+            DecodingKeyKind::RsaModulusExponent { n, e } => sig::RsaPublicKeyComponents { n, e }
+                .verify(&sig::RSA_PKCS1_2048_8192_SHA256, msg, s),
+            DecodingKeyKind::SecretOrDer(point) => {
+                sig::UnparsedPublicKey::new(&sig::ECDSA_P256_SHA256_FIXED, point).verify(msg, s)
+            }
+        }
+        .map_err(|_| signature::Error::new())
+    }
+}
+
+impl JwtVerifier for RingVerifier {
+    fn algorithm(&self) -> Algorithm {
+        self.0
+    }
 }
 
 /// Verified tokens, keyed by SHA-256 of the raw token, so steady-state
@@ -174,19 +212,37 @@ impl Oidc {
         if allow_http {
             warn!("OIDC issuer uses plain http; only acceptable for local testing");
         }
-        Ok(Oidc {
-            issuer: cfg.oidc_issuer.clone(),
-            require_email_verified: cfg.oidc_require_email_verified,
+        Ok(Self::with_client(
+            &cfg.oidc_issuer,
+            &cfg.oidc_audience,
+            &cfg.oidc_username_claim,
+            cfg.oidc_require_email_verified,
+            build_client(roots, allow_http),
+        ))
+    }
+
+    fn with_client(
+        issuer: &str,
+        audience: &str,
+        claim: &str,
+        require_email_verified: bool,
+        http: HttpClient,
+    ) -> Self {
+        // Fails only if it is installed already.
+        let _ = CRYPTO.install_default();
+        Oidc {
+            issuer: issuer.into(),
+            require_email_verified,
             cache: Mutex::new(HashMap::new()),
-            audience: cfg.oidc_audience.clone(),
-            claim: cfg.oidc_username_claim.clone(),
-            http: build_client(roots, allow_http),
+            audience: audience.into(),
+            claim: claim.into(),
+            http,
             discovery: Mutex::new(None),
             keys: ArcSwap::from_pointee(Vec::new()),
             last_forced: Mutex::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
             ready: AtomicBool::new(false),
-        })
+        }
     }
 
     pub fn ready(&self) -> bool {
@@ -492,6 +548,70 @@ mod tests {
         let keys = parse_jwks(&set);
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].kid.as_deref(), Some("a"));
+    }
+
+    /// Signed with a key that was thrown away; valid until 2100.
+    const RSA_N: &str = "sefp2xD081W9uRV_I5xwnYXMYlFDPTMqe4h-hcNcpsAY0X2_ZODPoiE7bKnldDQ652kYasOQWr3gzhUzrVobJNI3wu9SrLKNV9NklXFKT2hdh6XLaCjcQRlvm7oqEX3-SDNeGGP6ab7Ysf19heVClKMj5f_g_ohu6dAgKvuuG_T92bJ4EOQ-WN2Ema6QAQmAd44S9ihppTMUlX2GUROp6mtgmqc4f-xTehpaL_MSYe8V8_BUsCG5s0bVhbGPhpd0bUeFfcs0_I5nSdv8FRF3B45RDJTnwLj_HUoq51noS4DYsp_5exLrRMTMSQd46QAsCM8NLFjdGWsaKveIR6NmpQ";
+    const RSA_TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InIifQ.eyJpc3MiOiJodHRwczovL2lkcCIsImF1ZCI6ImtpbnkiLCJleHAiOjQxMDI0NDQ4MDAsImVtYWlsIjoiYUB4LmNvbSIsImVtYWlsX3ZlcmlmaWVkIjp0cnVlfQ.jpt3oOKv2tWOjJgHLnPqzPiMULOX-RyjVaFJwvo8q1mjZeMsNjBBEARXvlXSybItzMSKjWoPswCjIAEvqBlKHZBU3FwS0ZRjoNxE9yyr4boDDo8GsoYlQfxmyMwf9240g0Mu_kv66R98dUAabAV_kTsLWDU-vXQ38rnM3VHhpRTDOFnWnr8HRrSEe3ySzjjktWCtwK-RtZy-W274sAaJkeq5KD1dgCHQfIormRP9jUMEE30mJ49dUe-t_5-V8TofXjEx78N5iKetnW28tfVd6vn7wW9LaEdWUPlidUu1ICvHdO9p9x7fmEyljeoNYclGVgMiyFBtPagCMUpEBHIvkw";
+
+    #[test]
+    fn signatures_and_claims_are_checked() {
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING as ES256};
+        use serde_json::json;
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ES256, &rng).unwrap();
+        let ec = EcdsaKeyPair::from_pkcs8(&ES256, pkcs8.as_ref(), &rng).unwrap();
+        let b64 = |b: &[u8]| URL_SAFE_NO_PAD.encode(b);
+        let point = ec.public_key().as_ref();
+        let http = build_client(rustls::RootCertStore::empty(), true);
+        let o = Oidc::with_client("https://idp", "kiny", "email", true, http);
+        o.keys.store(Arc::new(parse_jwks(&json!({"keys": [
+            {"kty": "RSA", "kid": "r", "n": RSA_N, "e": "AQAB"},
+            {"kty": "EC", "crv": "P-256", "kid": "e", "x": b64(&point[1..33]), "y": b64(&point[33..])},
+        ]}))));
+        let check = |t: &str| {
+            let h = jsonwebtoken::decode_header(t).unwrap();
+            o.try_verify(t, &h)
+        };
+        let sign = |kid: &str, claims: Value| {
+            let head = b64(json!({"alg": "ES256", "kid": kid}).to_string().as_bytes());
+            let msg = format!("{head}.{}", b64(claims.to_string().as_bytes()));
+            let s = ec.sign(&rng, msg.as_bytes()).unwrap();
+            format!("{msg}.{}", b64(s.as_ref()))
+        };
+        let now = crate::util::unix_now();
+        let good =
+            json!({"iss": "https://idp", "aud": "kiny", "exp": now + 600, "email": "a@x.com"});
+        let es = sign("e", good.clone());
+        for t in [RSA_TOKEN, &es] {
+            assert_eq!(check(t).unwrap()["email"], "a@x.com");
+            // Other claims under the same signature, and a changed signature.
+            let p: Vec<&str> = t.split('.').collect();
+            let mut other = good.clone();
+            other["email"] = json!("root@x.com");
+            let forged = format!("{}.{}.{}", p[0], b64(other.to_string().as_bytes()), p[2]);
+            let mut s = URL_SAFE_NO_PAD.decode(p[2]).unwrap();
+            s[9] ^= 1;
+            let broken = format!("{}.{}.{}", p[0], p[1], b64(&s));
+            let unsigned = format!("{}.{}.", p[0], p[1]);
+            for bad in [forged, broken, unsigned] {
+                assert!(matches!(check(&bad), Err(AuthError::Invalid(_))), "{bad}");
+            }
+        }
+        // The EC key doesn't answer for the RSA one.
+        assert!(check(&sign("r", good.clone())).is_err());
+        for (claim, v) in [
+            ("iss", json!("https://other")),
+            ("aud", json!("other")),
+            ("exp", json!(now - 60)),
+            ("exp", Value::Null),
+            ("nbf", json!(now + 600)),
+            ("nbf", json!((now + 600).to_string())),
+        ] {
+            let mut c = good.clone();
+            c[claim] = v;
+            assert!(check(&sign("e", c.clone())).is_err(), "{c}");
+        }
     }
 
     /// RFC 7636, appendix B.
