@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hyper::{header, Request};
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
@@ -15,7 +16,7 @@ use crate::config::Config;
 use crate::kube::{
     build_client, read_body, req_body, root_store_from_pem, system_roots, HttpClient,
 };
-use crate::util::{err, Result};
+use crate::util::{err, form, Result};
 use crate::{info, warn};
 
 const FORCED_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(30);
@@ -44,11 +45,107 @@ pub struct Oidc {
     audience: String,
     claim: String,
     http: HttpClient,
-    jwks_uri: Mutex<Option<String>>,
+    discovery: Mutex<Option<Endpoints>>,
     keys: ArcSwap<Vec<Key>>,
     last_forced: Mutex<Option<Instant>>,
     refresh_lock: tokio::sync::Mutex<()>,
     ready: AtomicBool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Endpoints {
+    pub jwks: String,
+    pub authorization: String,
+    pub token: String,
+}
+
+impl Endpoints {
+    /// From a discovery document that must belong to `issuer`.
+    pub fn parse(d: &Value, issuer: &str) -> Result<Self> {
+        let get = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or_default();
+        if get("issuer").trim_end_matches('/') != issuer.trim_end_matches('/') {
+            return Err(err(format!("discovery issuer mismatch: {}", get("issuer"))));
+        }
+        if get("jwks_uri").is_empty() {
+            return Err(err("discovery document has no jwks_uri"));
+        }
+        Ok(Endpoints {
+            jwks: get("jwks_uri").into(),
+            authorization: get("authorization_endpoint").into(),
+            token: get("token_endpoint").into(),
+        })
+    }
+}
+
+/// 256 random bits, URL-safe (state, nonce and PKCE verifier).
+pub fn random_token() -> String {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut b)
+        .expect("system rng");
+    URL_SAFE_NO_PAD.encode(b)
+}
+
+/// S256 challenge for a PKCE verifier.
+pub fn pkce_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        verifier.as_bytes(),
+    ))
+}
+
+pub fn authorize_url(
+    endpoint: &str,
+    client_id: &str,
+    scopes: &str,
+    redirect_uri: &str,
+    state: &str,
+    nonce: &str,
+    challenge: &str,
+) -> String {
+    let q = form(&[
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("scope", scopes),
+        ("redirect_uri", redirect_uri),
+        ("state", state),
+        ("nonce", nonce),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+    ]);
+    let sep = if endpoint.contains('?') { '&' } else { '?' };
+    format!("{endpoint}{sep}{q}")
+}
+
+/// POST to a token endpoint. The response body is never put in an error.
+pub async fn token_request(
+    http: &HttpClient,
+    endpoint: &str,
+    params: &[(&str, &str)],
+) -> Result<Value> {
+    let req = Request::post(endpoint)
+        .header(header::ACCEPT, "application/json")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(req_body(form(params)))?;
+    let work = async {
+        let resp = http.request(req).await?;
+        let status = resp.status();
+        let body = read_body(resp, 256 * 1024).await?;
+        Ok::<_, crate::util::BoxError>((status, body))
+    };
+    let (status, body) = tokio::time::timeout(Duration::from_secs(15), work)
+        .await
+        .map_err(|_| err("token endpoint timed out"))??;
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if !status.is_success() {
+        let code = v
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("no details");
+        return Err(err(format!("token endpoint: HTTP {status}: {code:?}")));
+    }
+    Ok(v)
 }
 
 #[derive(Debug)]
@@ -84,7 +181,7 @@ impl Oidc {
             audience: cfg.oidc_audience.clone(),
             claim: cfg.oidc_username_claim.clone(),
             http: build_client(roots, allow_http),
-            jwks_uri: Mutex::new(None),
+            discovery: Mutex::new(None),
             keys: ArcSwap::from_pointee(Vec::new()),
             last_forced: Mutex::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
@@ -132,32 +229,54 @@ impl Oidc {
         Ok(serde_json::from_slice(&body)?)
     }
 
+    pub async fn endpoints(&self) -> Result<Endpoints> {
+        let lock = || self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(e) = lock().clone() {
+            return Ok(e);
+        }
+        let url = format!("{}/.well-known/openid-configuration", self.issuer);
+        let e = Endpoints::parse(&self.get_json(&url).await?, &self.issuer)?;
+        *lock() = Some(e.clone());
+        Ok(e)
+    }
+
+    /// Finish an authorization code login: redeem the code, then verify the
+    /// ID token like any other, plus its nonce. Returns the username.
+    pub async fn login(
+        &self,
+        client_id: &str,
+        code: &str,
+        verifier: &str,
+        redirect_uri: &str,
+        nonce: &str,
+    ) -> Result<String> {
+        let endpoint = self.endpoints().await?.token;
+        let params = [
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("code", code),
+            ("code_verifier", verifier),
+            ("redirect_uri", redirect_uri),
+        ];
+        let v = token_request(&self.http, &endpoint, &params).await?;
+        let token = v
+            .get("id_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err("no id_token in the response"))?;
+        let claims = self
+            .verify_claims(token)
+            .await
+            .map_err(|e| err(format!("id_token: {e}")))?;
+        if claims.get("nonce").and_then(Value::as_str) != Some(nonce) {
+            return Err(err("id_token nonce mismatch"));
+        }
+        self.username_from_claims(&claims)
+            .map_err(|e| err(format!("id_token: {e}")))
+    }
+
     async fn refresh(&self) -> Result<()> {
         let _g = self.refresh_lock.lock().await;
-        let cached_uri = self
-            .jwks_uri
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let uri = match cached_uri {
-            Some(u) => u,
-            None => {
-                let d = self
-                    .get_json(&format!("{}/.well-known/openid-configuration", self.issuer))
-                    .await?;
-                let iss = d.get("issuer").and_then(Value::as_str).unwrap_or_default();
-                if iss.trim_end_matches('/') != self.issuer {
-                    return Err(err(format!("discovery issuer mismatch: {iss}")));
-                }
-                let u = d
-                    .get("jwks_uri")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| err("discovery document has no jwks_uri"))?
-                    .to_owned();
-                *self.jwks_uri.lock().unwrap_or_else(|p| p.into_inner()) = Some(u.clone());
-                u
-            }
-        };
+        let uri = self.endpoints().await?.jwks;
         let set = self.get_json(&uri).await?;
         let keys = parse_jwks(&set);
         if keys.is_empty() {
@@ -223,6 +342,18 @@ impl Oidc {
     }
 
     async fn verify_uncached(&self, token: &str) -> Result<(String, u64), AuthError> {
+        let claims = self.verify_claims(token).await?;
+        // `exp` is required by the validation; cache without leeway.
+        let exp = claims
+            .get("exp")
+            .and_then(Value::as_f64)
+            .filter(|e| e.is_finite() && *e > 0.0)
+            .map(|e| e as u64)
+            .unwrap_or(0);
+        Ok((self.username_from_claims(&claims)?, exp))
+    }
+
+    async fn verify_claims(&self, token: &str) -> Result<Map<String, Value>, AuthError> {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|e| AuthError::Invalid(format!("header: {e}")))?;
         if !matches!(header.alg, Algorithm::RS256 | Algorithm::ES256) {
@@ -236,20 +367,10 @@ impl Oidc {
             self.forced_refresh().await;
             claims = self.try_verify(token, &header);
         }
-        let claims = match claims {
-            Err(AuthError::Missing) => {
-                return Err(AuthError::Invalid("no matching signing key".into()))
-            }
-            other => other?,
-        };
-        // `exp` is required by the validation above; cache without leeway.
-        let exp = claims
-            .get("exp")
-            .and_then(Value::as_f64)
-            .filter(|e| e.is_finite() && *e > 0.0)
-            .map(|e| e as u64)
-            .unwrap_or(0);
-        Ok((self.username_from_claims(&claims)?, exp))
+        match claims {
+            Err(AuthError::Missing) => Err(AuthError::Invalid("no matching signing key".into())),
+            other => other,
+        }
     }
 
     fn username_from_claims(&self, claims: &Map<String, Value>) -> Result<String, AuthError> {
@@ -371,6 +492,23 @@ mod tests {
         let keys = parse_jwks(&set);
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].kid.as_deref(), Some("a"));
+    }
+
+    /// RFC 7636, appendix B.
+    #[test]
+    fn pkce_vector() {
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        assert_eq!(random_token().len(), 43);
+    }
+
+    #[test]
+    fn discovery_must_match_the_issuer() {
+        let d = serde_json::json!({"issuer": "https://idp/", "jwks_uri": "https://idp/k"});
+        assert!(Endpoints::parse(&d, "https://idp").is_ok());
+        assert!(Endpoints::parse(&d, "https://other").is_err());
     }
 
     #[test]

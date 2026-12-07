@@ -7,8 +7,9 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bytes::Bytes;
-use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited};
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
 use hyper::body::Incoming;
+use hyper::header::HeaderValue;
 use hyper::{header, Method, Request, Response, StatusCode};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
@@ -25,7 +26,25 @@ pub type ReqBody = UnsyncBoxBody<Bytes, hyper::Error>;
 pub type HttpClient = Client<HttpsConnector<HttpConnector>, ReqBody>;
 
 pub const STATE_KEY: &str = "state.json";
+/// Access requests and grants. Versions without them leave this key alone
+/// (a merge patch only touches the keys it names).
+const ACCESS_KEY: &str = "access.json";
 const MAX_SECRET_BYTES: usize = 4 << 20;
+/// Bound on the decompressed state (guards against a corrupted or
+/// hostile Secret inflating without limit).
+const MAX_STATE_BYTES: u64 = 64 << 20;
+/// What Kubernetes allows for all keys of a Secret together, less the part
+/// kept free for requests and grants: neither may keep the other from being
+/// written.
+const STATE_MAX: usize = (1 << 20) - crate::access::RESERVED_BYTES;
+/// New users and groups are refused a little earlier, so that there is
+/// always room to deactivate someone.
+const GROWTH_MAX: usize = STATE_MAX - 16 * 1024;
+/// Plain JSON is used while it fits (readable with kubectl, and cheaper).
+const PLAIN_MAX: usize = 900_000;
+/// Fastest deflate: real SCIM state (random UUIDs) still shrinks ~3.5x,
+/// and level 3 cost 2.5x the CPU per write for 6% less.
+const GZIP_LEVEL: u32 = 1;
 /// Bound on every non-watch apiserver call (headers and body).
 const API_TIMEOUT: Duration = Duration::from_secs(15);
 /// Server-side watch window. Short windows bound how long a silently dead
@@ -70,6 +89,8 @@ pub fn build_client(roots: rustls::RootCertStore, allow_http: bool) -> HttpClien
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
+    // See `SOCKET_SEND_BUFFER` in `server`; clusters are closer than users.
+    http.set_recv_buffer_size(Some(32 * 1024));
     http.set_connect_timeout(Some(Duration::from_secs(10)));
     // Detect half-open connections (e.g. apiserver failover) on idle watches.
     http.set_keepalive(Some(Duration::from_secs(30)));
@@ -84,48 +105,216 @@ pub fn build_client(roots: rustls::RootCertStore, allow_http: bool) -> HttpClien
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(8)
-        .http1_max_buf_size(32 * 1024)
+        .http1_max_buf_size(16 * 1024)
         .build(connector)
 }
 
+/// Read a whole body into one buffer, sized from Content-Length when
+/// present (no second copy when it arrives in many frames).
 pub async fn read_body(resp: Response<Incoming>, limit: usize) -> Result<Bytes> {
-    Ok(Limited::new(resp.into_body(), limit)
-        .collect()
-        .await?
-        .to_bytes())
+    let hint = resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
+        .unwrap_or(0);
+    if hint > limit {
+        return Err(err("response body too large"));
+    }
+    let mut body = resp.into_body();
+    let mut buf = bytes::BytesMut::with_capacity(hint);
+    while let Some(frame) = body.frame().await {
+        if let Some(d) = frame?.data_ref() {
+            if buf.len() + d.len() > limit {
+                return Err(err("response body too large"));
+            }
+            buf.extend_from_slice(d);
+        }
+    }
+    Ok(buf.freeze())
 }
 
+/// Only the fields we read; everything else in the object is skipped
+/// without being materialised.
 #[derive(Deserialize)]
-struct SecretObj {
+struct SecretObj<'a> {
     metadata: SecretMeta,
-    #[serde(default)]
-    data: std::collections::HashMap<String, String>,
+    #[serde(default, borrow)]
+    data: SecretData<'a>,
 }
 
 #[derive(Deserialize)]
-struct SecretMeta {
+pub struct SecretMeta {
     #[serde(rename = "resourceVersion", default)]
-    resource_version: String,
+    pub resource_version: String,
 }
 
-pub fn decode_secret(v: serde_json::Value) -> Result<(ScimStore, String)> {
-    let s: SecretObj = serde_json::from_value(v)?;
-    let store = match s.data.get(STATE_KEY) {
-        Some(b64) if !b64.is_empty() => serde_json::from_slice(&B64.decode(b64)?)?,
+#[derive(Deserialize, Default)]
+struct SecretData<'a> {
+    /// Borrowed from the response when possible (base64 has no escapes).
+    #[serde(rename = "state.json", default, borrow)]
+    state: Option<std::borrow::Cow<'a, str>>,
+    #[serde(rename = "access.json", default, borrow)]
+    access: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// Object with metadata only (e.g. to check a watch event's version before
+/// paying for decoding the state).
+#[derive(Deserialize)]
+pub struct MetaOnly {
+    pub metadata: SecretMeta,
+}
+
+pub fn decode_secret(json: &[u8]) -> Result<(ScimStore, String)> {
+    let s: SecretObj = serde_json::from_slice(json)?;
+    let mut store: ScimStore = match s.data.state {
+        Some(b64) if !b64.is_empty() => decode_state(&B64.decode(b64.as_bytes())?)?,
         _ => ScimStore::default(),
     };
+    if let Some(b64) = s.data.access.filter(|a| !a.is_empty()) {
+        store.access = Arc::new(serde_json::from_slice(&B64.decode(b64.as_bytes())?)?);
+    }
+    store.intern();
     Ok((store, s.metadata.resource_version))
 }
 
+/// Reads plain JSON or the gzip-compressed compact form (see `encode_state`).
+pub fn decode_state(bytes: &[u8]) -> Result<ScimStore> {
+    use std::io::Read;
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Ok(serde_json::from_slice(bytes)?);
+    }
+    // Inflate into one buffer and parse it in place: strings are borrowed
+    // straight into their final `Arc<str>` (no temporary `String` per
+    // field), which keeps the allocator's peak close to the live data.
+    // The gzip trailer holds the uncompressed size, so the buffer does not
+    // have to grow (and briefly exist twice). It is only a hint.
+    let size = bytes
+        .last_chunk()
+        .map_or(0, |t| u64::from(u32::from_le_bytes(*t)));
+    let mut json = Vec::with_capacity(size.min(MAX_STATE_BYTES) as usize);
+    flate2::read::GzDecoder::new(bytes)
+        .take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut json)?;
+    if json.len() as u64 > MAX_STATE_BYTES {
+        return Err(err("state exceeds 64 MiB when decompressed"));
+    }
+    crate::compact::from_slice(&json)
+}
+
+/// Collects output up to a limit, then fails: a state too big for plain
+/// JSON is noticed without serialising the rest of it.
+struct Capped {
+    buf: Vec<u8>,
+    max: usize,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() + b.len() > self.max {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Plain JSON while it fits in a Secret, gzip over the compact form (see
+/// `compact`) beyond that. A state that
+/// `decode_state` would refuse (over `MAX_STATE_BYTES` uncompressed) is
+/// rejected here, before anything is written.
+pub fn encode_state(store: &ScimStore) -> Result<Vec<u8>> {
+    encode_state_with(store, PLAIN_MAX, MAX_STATE_BYTES)
+}
+
+fn encode_state_with(store: &ScimStore, plain_max: usize, max: u64) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let mut plain = Capped {
+        buf: Vec::new(),
+        max: plain_max,
+    };
+    match serde_json::to_writer(&mut plain, store) {
+        Ok(()) => return Ok(plain.buf),
+        Err(e) if e.is_io() => drop(plain),
+        Err(e) => return Err(e.into()),
+    }
+    let json = crate::compact::to_vec(store)?;
+    if json.len() as u64 > max {
+        return Err(err(format!(
+            "state would be {} bytes uncompressed (limit {max})",
+            json.len()
+        )));
+    }
+    let mut gz = flate2::write::GzEncoder::new(
+        Vec::with_capacity(json.len() / 3),
+        flate2::Compression::new(GZIP_LEVEL),
+    );
+    gz.write_all(&json)?;
+    Ok(gz.finish()?)
+}
+
+/// `{"metadata":{"resourceVersion":..},"data":{"state.json":"<base64>"}}`,
+/// written straight into one buffer. Only keys that differ from `base` are
+/// sent: deciding on a request doesn't re-encode thousands of users.
+pub fn patch_body(store: &ScimStore, base: &ScimStore, resource_version: &str) -> Result<Vec<u8>> {
+    let mut parts: Vec<(&str, Vec<u8>)> = Vec::new();
+    if store.users != base.users || store.groups != base.groups {
+        let state = encode_state(store)?;
+        let grows = store.users.len() > base.users.len() || store.groups.len() > base.groups.len();
+        let max = if grows { GROWTH_MAX } else { STATE_MAX };
+        if state.len() > max {
+            return Err(err(format!(
+                "state would be {} bytes (limit {max}): too many users or groups",
+                state.len()
+            )));
+        }
+        parts.push((STATE_KEY, state));
+    }
+    if store.access != base.access {
+        parts.push((ACCESS_KEY, serde_json::to_vec(&*store.access)?));
+    }
+    let size: usize = parts
+        .iter()
+        .map(|(_, d)| d.len().div_ceil(3) * 4 + 32)
+        .sum();
+    let mut out = String::with_capacity(size + resource_version.len() + 64);
+    out.push_str(r#"{"metadata":{"resourceVersion":"#);
+    out.push_str(&serde_json::to_string(resource_version)?);
+    out.push_str(r#"},"data":{"#);
+    for (i, (key, data)) in parts.iter().enumerate() {
+        out.push_str(if i > 0 { r#",""# } else { "\"" });
+        out.push_str(key);
+        out.push_str(r#"":""#);
+        B64.encode_string(data, &mut out);
+        out.push('"');
+    }
+    out.push_str("}}");
+    Ok(out.into_bytes())
+}
+
+/// The apiserver echoes the whole Secret after a PATCH; we already hold
+/// what we wrote, so only the new resourceVersion is read.
+pub fn patched_rv(resp: &[u8]) -> Result<String> {
+    let m: MetaOnly = serde_json::from_slice(resp)?;
+    if m.metadata.resource_version.is_empty() {
+        return Err(err("patch response without resourceVersion"));
+    }
+    Ok(m.metadata.resource_version)
+}
+
 pub enum PatchOutcome {
-    Updated(ScimStore, String),
+    /// New resourceVersion of exactly the state that was sent.
+    Updated(String),
     Conflict,
 }
 
 pub struct KubeClient {
     pub http: HttpClient,
     pub base: String,
-    token: ArcSwap<String>,
+    /// `Bearer <ServiceAccount token>`, marked sensitive.
+    auth: ArcSwap<HeaderValue>,
     token_path: String,
     namespace: String,
     name: String,
@@ -134,19 +323,20 @@ pub struct KubeClient {
 impl KubeClient {
     pub fn new(cfg: &Config) -> Result<Self> {
         let roots = root_store_from_pem(&cfg.sa_ca_path)?;
-        let token = read_token(&cfg.sa_token_path)?;
+        let auth = read_token(&cfg.sa_token_path)?;
         Ok(KubeClient {
             http: build_client(roots, false),
             base: cfg.k8s_api_url.clone(),
-            token: ArcSwap::from_pointee(token),
+            auth: ArcSwap::from_pointee(auth),
             token_path: cfg.sa_token_path.clone(),
             namespace: cfg.state_namespace.clone(),
             name: cfg.state_secret_name.clone(),
         })
     }
 
-    pub fn bearer(&self) -> Arc<String> {
-        self.token.load_full()
+    /// Cheap clone of the current credential header (a refcount bump).
+    pub fn auth_header(&self) -> HeaderValue {
+        HeaderValue::clone(&self.auth.load())
     }
 
     /// Projected SA tokens rotate; re-read the file every 5 minutes.
@@ -156,8 +346,8 @@ impl KubeClient {
         loop {
             tick.tick().await;
             match read_token(&self.token_path) {
-                Ok(t) if t != **self.token.load() => {
-                    self.token.store(Arc::new(t));
+                Ok(t) if t != **self.auth.load() => {
+                    self.auth.store(Arc::new(t));
                     info!("reloaded ServiceAccount token");
                 }
                 Ok(_) => {}
@@ -176,7 +366,7 @@ impl KubeClient {
         let mut b = Request::builder()
             .method(method)
             .uri(format!("{}{}", self.base, path))
-            .header(header::AUTHORIZATION, format!("Bearer {}", self.bearer()))
+            .header(header::AUTHORIZATION, self.auth_header())
             .header(header::ACCEPT, "application/json");
         if let Some(ct) = ctype {
             b = b.header(header::CONTENT_TYPE, ct);
@@ -195,7 +385,7 @@ impl KubeClient {
         )
     }
 
-    async fn json_or_err(resp: Response<Incoming>, what: &str) -> Result<serde_json::Value> {
+    async fn body_or_err(resp: Response<Incoming>, what: &str) -> Result<Bytes> {
         let status = resp.status();
         let body = tokio::time::timeout(API_TIMEOUT, read_body(resp, MAX_SECRET_BYTES))
             .await
@@ -206,19 +396,18 @@ impl KubeClient {
                 String::from_utf8_lossy(&body)
             )));
         }
-        Ok(serde_json::from_slice(&body)?)
+        Ok(body)
     }
 
     /// `Ok(None)` when the Secret does not exist.
-    pub async fn get_secret(&self) -> Result<Option<(ScimStore, String)>> {
+    pub async fn get_secret(&self) -> Result<Option<Bytes>> {
         let resp = self
             .call(Method::GET, &self.secret_path(), None, Bytes::new())
             .await?;
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let v = Self::json_or_err(resp, "get secret").await?;
-        decode_secret(v).map(Some)
+        Self::body_or_err(resp, "get secret").await.map(Some)
     }
 
     pub async fn create_secret(&self, store: &ScimStore) -> Result<(ScimStore, String)> {
@@ -231,7 +420,7 @@ impl KubeClient {
                 "namespace": self.namespace,
                 "labels": {"app.kubernetes.io/managed-by": "kiny"},
             },
-            "data": { STATE_KEY: B64.encode(serde_json::to_vec(store)?) },
+            "data": { STATE_KEY: B64.encode(encode_state(store)?) },
         });
         let path = format!("/api/v1/namespaces/{}/secrets", self.namespace);
         let resp = self
@@ -242,7 +431,7 @@ impl KubeClient {
                 serde_json::to_vec(&body)?.into(),
             )
             .await?;
-        decode_secret(Self::json_or_err(resp, "create secret").await?)
+        decode_secret(&Self::body_or_err(resp, "create secret").await?)
     }
 
     /// Optimistic-concurrency write. A JSON merge patch that carries
@@ -252,25 +441,22 @@ impl KubeClient {
     pub async fn patch_secret(
         &self,
         store: &ScimStore,
+        base: &ScimStore,
         resource_version: &str,
     ) -> Result<PatchOutcome> {
-        let body = serde_json::json!({
-            "metadata": {"resourceVersion": resource_version},
-            "data": { STATE_KEY: B64.encode(serde_json::to_vec(store)?) },
-        });
         let resp = self
             .call(
                 Method::PATCH,
                 &self.secret_path(),
                 Some("application/merge-patch+json"),
-                serde_json::to_vec(&body)?.into(),
+                patch_body(store, base, resource_version)?.into(),
             )
             .await?;
         if resp.status() == StatusCode::CONFLICT {
             return Ok(PatchOutcome::Conflict);
         }
-        let (s, rv) = decode_secret(Self::json_or_err(resp, "patch secret").await?)?;
-        Ok(PatchOutcome::Updated(s, rv))
+        let body = Self::body_or_err(resp, "patch secret").await?;
+        Ok(PatchOutcome::Updated(patched_rv(&body)?))
     }
 
     pub async fn watch_secret(&self, resource_version: &str) -> Result<Response<Incoming>> {
@@ -291,11 +477,89 @@ impl KubeClient {
     }
 }
 
-fn read_token(path: &str) -> Result<String> {
+pub fn read_token(path: &str) -> Result<HeaderValue> {
     let t = std::fs::read_to_string(path).map_err(|e| err(format!("{path}: {e}")))?;
-    let t = t.trim().to_owned();
+    let t = t.trim();
     if t.is_empty() {
         return Err(err(format!("{path}: empty token")));
     }
-    Ok(t)
+    let mut v = HeaderValue::try_from(format!("Bearer {t}"))
+        .map_err(|_| err(format!("{path}: token is not a valid header value")))?;
+    v.set_sensitive(true);
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_state_stays_plain_large_state_is_bounded() {
+        let mut s = ScimStore::default();
+        crate::scim::create_user(&mut s, &serde_json::json!({"userName": "a@x.com"}), "u1")
+            .unwrap();
+        let plain = encode_state(&s).unwrap();
+        assert_eq!(plain, serde_json::to_vec(&s).unwrap());
+        let len = plain.len();
+        assert_eq!(encode_state_with(&s, len, 0).unwrap(), plain);
+        // One byte over: compact, and bounded by its own size.
+        let compact = crate::compact::to_vec(&s).unwrap().len() as u64;
+        let gz = encode_state_with(&s, len - 1, compact).unwrap();
+        assert_eq!(decode_state(&gz).unwrap(), s);
+        assert!(encode_state_with(&s, len - 1, compact - 1).is_err());
+    }
+
+    #[test]
+    fn state_roundtrips_compressed_and_reads_plain_json() {
+        let mut s = ScimStore::default();
+        crate::scim::create_user(&mut s, &serde_json::json!({"userName": "a@x.com"}), "u1")
+            .unwrap();
+        let gz = encode_state_with(&s, 0, MAX_STATE_BYTES).unwrap();
+        assert_eq!(&gz[..2], &[0x1f, 0x8b]);
+        assert_eq!(decode_state(&gz).unwrap(), s);
+        assert_eq!(decode_state(&serde_json::to_vec(&s).unwrap()).unwrap(), s);
+
+        let body = patch_body(&s, &ScimStore::default(), "7").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["metadata"]["resourceVersion"], "7");
+        let (back, rv) = decode_secret(&body).unwrap();
+        assert_eq!((&back, rv.as_str()), (&s, "7"));
+    }
+
+    #[test]
+    fn patch_carries_only_changed_keys() {
+        let base = crate::access::tests::store();
+        let mut next = base.clone();
+        let ask = serde_json::json!({"role": "debug", "clusters": ["dev"], "reason": "x"});
+        let policy = crate::access::tests::policy();
+        crate::access::create(&mut next, &policy, "ann", &ask, "r1", 5).unwrap();
+        let keys = |s: &ScimStore, b: &ScimStore| {
+            let v: serde_json::Value =
+                serde_json::from_slice(&patch_body(s, b, "7").unwrap()).unwrap();
+            let data = v["data"].as_object().unwrap();
+            data.keys().cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&next, &base), [ACCESS_KEY]);
+        assert_eq!(keys(&base, &ScimStore::default()), [STATE_KEY]);
+        assert_eq!(keys(&next, &ScimStore::default()), [ACCESS_KEY, STATE_KEY]);
+        let body = patch_body(&next, &ScimStore::default(), "7").unwrap();
+        assert_eq!(decode_secret(&body).unwrap().0, next);
+        // A damaged access document is an error, not "no grants".
+        let bad = br#"{"metadata":{"resourceVersion":"1"},"data":{"access.json":"e30x"}}"#;
+        assert!(decode_secret(bad).is_err());
+    }
+
+    #[test]
+    fn decompression_is_bounded() {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let zeros = vec![b' '; 1 << 20];
+        for _ in 0..65 {
+            gz.write_all(&zeros).unwrap();
+        }
+        let bomb = gz.finish().unwrap();
+        assert!(bomb.len() < 1 << 20);
+        assert!(decode_state(&bomb).is_err());
+        assert!(decode_state(&[0x1f, 0x8b, 0, 0]).is_err());
+    }
 }

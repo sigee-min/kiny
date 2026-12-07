@@ -3,184 +3,74 @@
 [![CI](https://github.com/sigee-min/kiny/actions/workflows/ci.yml/badge.svg)](https://github.com/sigee-min/kiny/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-An ultra-light SCIM 2.0 server and Kubernetes impersonation proxy.
+Company login and temporary access for on-premises Kubernetes clusters.
 
-kiny receives SCIM 2.0 provisioning events from your IdP (Okta, Entra ID, …), keeps users and groups in a single Kubernetes `Secret`, authenticates `kubectl` requests with OIDC, and forwards them to `kube-apiserver` with `Impersonate-*` headers.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.webp">
+  <img alt="The dashboard, showing my access and the time left" src="docs/dashboard-light.webp">
+</picture>
 
-- Single-threaded tokio, HTTP/1.1, rustls (ring), no OpenSSL. The `FROM scratch` image is **3.5 MB**; RSS is **2 MB** idle and stays **under 10 MB** at the connection cap.
-- Management plane (SCIM, `:8444`) and data plane (Kubernetes proxy, `:8443`) listen on separate ports, so each can have its own `NetworkPolicy`.
-- No database, PVC or Redis. State lives in one `Secret`: written with optimistic locking and synchronised across replicas with a watch.
-- Deprovisioning takes effect immediately: when a user is deactivated, deleted or loses a group, their open `exec`, `attach`, `port-forward`, `watch` and `logs -f` streams are cut on every replica.
+- **One login** for `kubectl` in every cluster, with your IdP (OIDC and SCIM)
+- **Access that ends by itself**: request, approve, give or hand over a role for a limited time
+- **No database**: one small pod, its state in a Kubernetes Secret
 
-```text
-[IdP: Okta / Entra ID]                 [User: kubectl (OIDC JWT)]
-          │ SCIM (bearer token)                    │ HTTPS
-          ▼                                        ▼
-┌────────────────────────── kiny pod ──────────────────────────┐
-│  SCIM server :8444                  K8s proxy :8443           │
-│   /scim/v2/Users, /Groups            1. verify OIDC JWT       │
-│   write ─▶ Secret (409 retry)        2. look up user/groups   │
-│                                      3. strip Impersonate-*   │
-│  Secret watcher ─▶ ArcSwap<State>    4. inject identity       │
-│                    SessionTracker    5. stream / upgrade      │
-└──────────────┬──────────────────────────────────┬────────────┘
-               │ get / watch / patch Secret        │ impersonated requests
-               ▼                                   ▼
-                     kube-apiserver
-```
+## Use
 
-## Source layout
-
-| File | Responsibility |
-| --- | --- |
-| `src/state.rs` | `ScimStore` (persisted model), `StateSnapshot` (O(1) lookup index), privilege-reduction diff, `SessionTracker` (per-user `CancellationToken`) |
-| `src/kube.rs` | apiserver client: ServiceAccount token reload every 5 minutes, Secret GET/POST/PATCH/WATCH |
-| `src/sync.rs` | Secret watch loop (exponential backoff, full re-read on 410 or disconnect), group-commit writer with 409 retries |
-| `src/scim.rs` | SCIM `/Users`, `/Groups`, `ServiceProviderConfig`, `ResourceTypes`; pure functions, unit tested |
-| `src/oidc.rs` | Discovery and cached JWKS, RS256/ES256, forced refresh on unknown `kid` (at most every 30 s), hourly refresh, verified-token cache |
-| `src/proxy.rs` | Header stripping and injection, streaming proxy, SPDY/WebSocket upgrade piping, session cancellation |
-| `src/server.rs` | TLS listener, global and per-IP connection caps, handshake/header/write-stall timeouts, `max_buf_size(16 KiB)` |
-
-## Build and deploy
+Get `kinyctl` from the [releases](https://github.com/sigee-min/kiny/releases) or [build it](CONTRIBUTING.md), then log in once:
 
 ```bash
-cargo test
+kinyctl login https://kiny.example.com:30443
 ```
+
+Plain `kubectl` now works in every cluster you may use. For more rights, open the dashboard at `/kiny/` or type:
 
 ```bash
-docker build -t kiny:dev .
+kinyctl request edit --cluster dev --for 2h --reason "fix the rollout"
 ```
 
-Released images are published as `ghcr.io/sigee-min/kiny` (see [Releases](#ci-and-releases)).
+`kinyctl help` lists the rest.
 
-Create the TLS and SCIM token Secrets described at the top of `deploy/deployment.yaml`, then:
+## Install
+
+You need Kubernetes 1.30 or later.
+
+1. At the IdP, register a public client with PKCE and the redirect URIs `https://<kiny>/kiny/auth/callback`, `http://localhost:8000` and `http://localhost:18000`.
+
+2. Create the Secrets:
+
+   ```bash
+   kubectl -n kube-system create secret tls kiny-tls --cert=tls.crt --key=tls.key
+   ```
+
+   ```bash
+   kubectl -n kube-system create secret generic kiny-scim-token --from-literal=token="$(openssl rand -hex 32)"
+   ```
+
+   ```bash
+   kubectl -n kube-system create secret generic kiny-session-key --from-literal=key="$(openssl rand -hex 32)"
+   ```
+
+3. Edit `deploy/settings.env` (addresses) and `deploy/policy.json` (who may do what), then:
+
+   ```bash
+   kubectl apply -k deploy/
+   ```
+
+4. Point the IdP's SCIM provisioning at `https://<host>/scim/v2` with the token from step 2. This is the Service `kiny-scim`, open only to the namespace `ingress-nginx` until you change the NetworkPolicy.
+
+To add another cluster, run this and put the line it prints into `policy.json`:
 
 ```bash
-kubectl apply -f deploy/rbac.yaml -f deploy/deployment.yaml
+deploy/add-cluster.sh seoul-prod <its-kubectl-context>
 ```
 
-`deploy/rbac.yaml` pre-creates the empty state Secret, so kiny's RBAC needs no `create` permission. It may only `get`, `watch`, `update` and `patch` that one Secret by name, and only `impersonate` users and groups.
+> [!IMPORTANT]
+> kiny can impersonate anyone in its clusters. Let only cluster administrators into its namespace, and keep an admin kubeconfig for each cluster in case kiny is down.
 
-Example user kubeconfig with [kubelogin](https://github.com/int128/kubelogin):
+## More
 
-```yaml
-users:
-- name: oidc
-  user:
-    exec:
-      apiVersion: client.authentication.k8s.io/v1beta1
-      command: kubectl
-      args: [oidc-login, get-token, --oidc-issuer-url=https://org.okta.com/oauth2/default, --oidc-client-id=kubernetes, --oidc-extra-scope=email]
-```
+- [Reference](docs/reference.md): policy, settings, networking, failures, audit log, limits
+- [Design and measurements](docs/design.md)
+- [Development and releases](CONTRIBUTING.md)
 
-Point the cluster's `server` at the kiny proxy Service and set `certificate-authority` to the CA of kiny's TLS certificate.
-
-## Configuration
-
-| Variable | Required | Default | Description |
-| --- | --- | --- | --- |
-| `TLS_CERT_PATH` / `TLS_KEY_PATH` | yes | – | TLS certificate and key for both listeners |
-| `SCIM_BEARER_TOKEN` | yes¹ | – | Bearer token the IdP uses for SCIM (at least 16 characters) |
-| `SCIM_BEARER_TOKEN_FILE` | | – | Read the SCIM token from a file instead |
-| `OIDC_ISSUER_URL` | yes | – | e.g. `https://org.okta.com/oauth2/default` |
-| `OIDC_AUDIENCE` | yes | – | Expected JWT `aud` |
-| `OIDC_USERNAME_CLAIM` | | `email` | JWT claim matched against SCIM `userName` |
-| `OIDC_REQUIRE_EMAIL_VERIFIED` | | `true` | With the `email` claim, reject tokens that lack `email_verified: true` |
-| `OIDC_CA_PATH` | | system roots | CA bundle for an IdP with a private CA |
-| `STATE_SECRET_NAMESPACE` | yes | – | Namespace of the state Secret |
-| `STATE_SECRET_NAME` | | `kiny-state` | Name of the state Secret |
-| `PROXY_LISTEN_ADDR` | | `0.0.0.0:8443` | Kubernetes proxy listener |
-| `SCIM_LISTEN_ADDR` | | `0.0.0.0:8444` | SCIM listener (also serves `/healthz`, `/readyz`) |
-| `K8S_API_URL` | | `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` | Upstream apiserver |
-| `SA_TOKEN_PATH` / `SA_CA_PATH` | | `/var/run/secrets/kubernetes.io/serviceaccount/{token,ca.crt}` | ServiceAccount credentials |
-| `IMPERSONATE_GROUP_PREFIX` | | – | Prefix added to every SCIM group in `Impersonate-Group` (e.g. `idp:`), like the apiserver's `--oidc-groups-prefix` |
-| `IMPERSONATE_SYSTEM_AUTHENTICATED` | | `false` | Also send `Impersonate-Group: system:authenticated` (the apiserver normally adds it on its own) |
-| `MAX_CONNECTIONS` | | `256` | Concurrent connections on the proxy listener (about 30 KB each) |
-| `MAX_CONNECTIONS_PER_IP` | | `64` | Concurrent proxy connections per client IP; `0` disables. Raise it if many users share one source IP (SNAT) |
-| `SCIM_MAX_CONNECTIONS` | | `32` | Concurrent connections on the SCIM listener |
-| `STATE_WRITE_MAX_RETRIES` | | `3` | Retries per write batch after a 409 Conflict on the state Secret |
-
-¹ One of `SCIM_BEARER_TOKEN` or `SCIM_BEARER_TOKEN_FILE` is required.
-
-## SCIM support
-
-Implements the subset of RFC 7643/7644 that Okta and Entra ID provisioning use:
-
-- `GET/POST /scim/v2/Users`, `GET/PUT/PATCH/DELETE /scim/v2/Users/{id}`. Duplicate `userName` returns `409`.
-- `GET/POST /scim/v2/Groups`, `GET/PUT/PATCH/DELETE /scim/v2/Groups/{id}`. PATCH supports `add`, `remove` and `replace` with `path: "members"` and `members[value eq "..."]`.
-- Filters of the form `attr eq "value"` on `userName`, `displayName`, `externalId` and `id`; `startIndex`/`count` paging; `excludedAttributes=members`.
-- Entra ID quirks such as capitalised ops (`"Replace"`) and string booleans (`"False"`).
-- `ServiceProviderConfig` and `ResourceTypes`.
-
-## Design notes
-
-- **Header spoofing is impossible.** Every client `Impersonate-*` header (any case) and the client `Authorization` header are removed before kiny injects its own `Authorization: Bearer <SA token>`, `Impersonate-User` and one `Impersonate-Group` per SCIM group.
-- **Reserved names are blocked twice.** SCIM refuses `userName`s starting with `system:` or `kubeadm:` (any case), and the proxy never injects such a user or group, so neither `system:masters` nor kubeadm's `kubeadm:cluster-admins` can be granted from the IdP. Set `IMPERSONATE_GROUP_PREFIX` to keep IdP groups in their own namespace entirely.
-- **One login, one user.** Login lookup folds case exactly like SCIM's uniqueness check (ASCII only), so look-alike Unicode names such as `\u212Aate` (Kelvin sign) can't resolve to `kate`. Identity strings with control characters, or over 256 bytes, are rejected with `400`.
-- **Unverified emails are rejected.** With the default `email` claim, tokens must carry `email_verified: true`. Entra ID doesn't send this claim and its `email` is user-editable, so use `OIDC_USERNAME_CLAIM=upn` (or `preferred_username`) there rather than turning the check off.
-- **Unauthenticated clients can't hold the proxy.** TLS handshakes time out after 5 s and request heads (including keep-alive idle) after 15 s. `401` responses close the connection, and each client IP gets at most 64 slots. A peer that stops reading for 60 s is dropped, but quiet watches and exec sessions are unaffected. Rejected-token logs are limited to one line per second.
-- **Verified tokens are cached.** Tokens are cached by SHA-256 until their `exp`, so steady-state requests skip signature verification. The cache is cleared whenever the JWKS changes.
-- **Sessions end on any privilege reduction.** Live streams are cancelled when a user is deactivated, deleted or renamed, or loses any group. A `PUT` that omits `active` keeps the current value, so a profile update can't re-enable a deactivated user. A write that is a no-op locally is confirmed against the live Secret before it succeeds, so a stale replica can't swallow a deactivation.
-- **Watches can't silently die.** Watch windows are 60 s, a stream silent for 75 s is restarted, apiserver calls time out after 15 s, and connections use TCP keepalive.
-- **Writes use JSON merge `PATCH` with `metadata.resourceVersion`.** It gives the same 409 optimistic-locking semantics as `PUT`, without wiping labels or annotations set by Helm or other tools.
-- **One writer per replica with group commit.** SCIM changes queued while a PATCH is in flight go out together in the next PATCH. This prevents one replica from starving the other when both write continuously; retries use jittered backoff and re-read the Secret after the backoff.
-- **Health probes are only on the SCIM port.** `/healthz` (liveness) and `/readyz` (state and JWKS loaded) live there, because on `:8443` they would shadow the apiserver's own `/healthz`.
-
-## Verification
-
-Tested on a single-node kind cluster with 2 replicas and the `FROM scratch` image:
-
-| Check | Result |
-| --- | --- |
-| Memory: 500 users / 51 groups loaded, 20 concurrent `kubectl` requests × 3 plus live watch and exec | RSS **4.7 MB** idle, **5.6–6.0 MB** under load, **8.3 MB** peak (VmHWM, including bulk SCIM writes) |
-| Memory per connection: 128 idle authenticated TLS keep-alive connections | **5.9 MB** RSS (about 30 KB per connection) |
-| CPU: 20 keep-alive clients listing pods for 20 s at the 100m CPU limit | **0.33 ms** CPU per proxied request, 302 req/s, 0 errors (`opt-level = "s"`; `"z"` used 0.53 ms per request for a 0.14 MB smaller image) |
-| Token attacks: `alg: none`, HS256 signed with the JWKS, tampered payload, expired, wrong `aud`, `email_verified` false or missing | all `401` |
-| Identity attacks: Kelvin-sign look-alike of a provisioned user, `SYSTEM:` claim, groups `system:masters`, `kubeadm:cluster-admins`, CRLF in `userName` | separate unprivileged user, `403`, groups never injected, SCIM `400` |
-| Request smuggling: `Content-Length` + `Transfer-Encoding`, obfuscated `Transfer-Encoding`, obs-fold header continuation, 32 KB header | `400`, `400`, `400`, `431` |
-| Connection exhaustion: 300 raw TCP sockets from one pod; pipelining without reading | 64 accepted and dropped after 5 s, other clients served in 9 ms; stalled connection closed at 60 s |
-| Header spoofing: sent `Impersonate-Group: system:masters`, `impersonate-user: admin`, `IMPERSONATE-EXTRA-x` | apiserver saw only `alice@company.com`, `[k8s-dev-group, system:authenticated]` |
-| Instant revocation: `exec`, `get -w`, `logs -f` open via pod B; `PATCH active=false` sent to pod A | Pod B closed all three streams **~85 ms** after the PATCH started (a lone watch: **12 ms**); later requests get 403 |
-| HA propagation: group removal via pod A, read via pod B | Visible on the first read after the PATCH (170 ms including the PATCH) |
-| Restart: both pods force-deleted | Both new pods loaded `500 users, 51 groups` with the same permissions |
-| Concurrent writes: 8 parallel SCIM writers across both pods, ~550 writes | 33 conflicts absorbed by retries; 2 transient 503s handled by client retry |
-
-When both replicas write continuously, the default of 3 retries occasionally returns `503`. Okta and Entra ID retry 5xx responses, so provisioning still completes; if large bulk syncs are frequent, set `STATE_WRITE_MAX_RETRIES` to 5–8.
-
-## Limitations
-
-- No TLS certificate hot reload; rotate certificates with a rolling restart.
-- A Secret holds at most 1 MiB, which fits roughly 3,000 users with the current schema (500 users with names and emails take 165 KB).
-- SCIM filters support only `attr eq "value"`, which is enough for Okta and Entra ID provisioning.
-- `MAX_CONNECTIONS_PER_IP` counts the source IP kiny sees. Behind SNAT (e.g. a `LoadBalancer` with `externalTrafficPolicy: Cluster`), many users share one IP; use `externalTrafficPolicy: Local` or raise the limit.
-- resourceVersions are compared numerically. After an etcd restore that rewinds them, restart kiny so it reloads the Secret.
-
-## CI and releases
-
-| Workflow | Trigger | What it does |
-| --- | --- | --- |
-| `.github/workflows/ci.yml` | push to `main`, pull requests, reused by releases | `cargo fmt --check`, `clippy -D warnings`, `cargo test`, image build (no push) |
-| `.github/workflows/release.yml` | **manual** (`workflow_dispatch`) | validate → CI → native amd64/arm64 builds → multi-arch image on GHCR → `vX.Y.Z` tag and GitHub Release |
-
-To release:
-
-1. Bump `version` in `Cargo.toml` (run `cargo check` to update `Cargo.lock`) and merge to `main`.
-2. In GitHub, open Actions → **Release** → Run workflow and enter the version (e.g. `0.2.0`). Untick `latest` to leave `:latest` where it is.
-
-```bash
-gh workflow run release.yml -f version=0.2.0
-```
-
-The workflow refuses to run from a branch other than `main`, with a non-semver version, with a version that differs from `Cargo.toml`, or when the tag already exists.
-
-Each release produces:
-
-- `ghcr.io/sigee-min/kiny:X.Y.Z`, `:X.Y` and `:latest` for linux/amd64 and linux/arm64, with buildx provenance.
-- For pre-releases (e.g. `1.0.0-rc.1`), only the `:X.Y.Z-rc.1` tag, and the GitHub Release is marked as a prerelease.
-- Release assets: static `kiny-linux-{amd64,arm64}` binaries, `SHA256SUMS`, and release notes with the image digest.
-
-Dependabot opens weekly update PRs for Cargo, GitHub Actions and the Docker base image.
-
-## License
-
-Licensed under the [Apache License, Version 2.0](LICENSE).
+[Apache License 2.0](LICENSE)

@@ -1,0 +1,31 @@
+{
+  "clusters": [
+    {
+      "name": "main",
+      "description": "The cluster kiny runs in"
+    }
+  ],
+  "defaults": {
+    "developers": ["kiny:view"],
+    "sre": ["kiny:view", "kiny:edit"]
+  },
+  "roles": {
+    "edit": {
+      "description": "Change workloads",
+      "kubernetes_groups": ["kiny:edit"],
+      "requesters": ["developers"],
+      "approvers": ["sre"],
+      "transferable": true,
+      "max_duration": "8h"
+    },
+    "cluster-admin": {
+      "description": "Full control, for incidents",
+      "kubernetes_groups": ["kiny:cluster-admin"],
+      "requesters": ["sre"],
+      "approvers": ["sre"],
+      "max_duration": "1h"
+    }
+  },
+  "auditors": ["security"],
+  "admins": ["platform-admins"]
+}

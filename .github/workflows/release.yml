@@ -106,7 +106,7 @@ jobs:
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=release-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}
-      - name: Export static binary (same build, from cache)
+      - name: Export static binaries (same build, from cache)
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -122,6 +122,7 @@ jobs:
           mkdir -p digests dist
           touch "digests/${DIGEST#sha256:}"
           mv out/kiny "dist/kiny-linux-${{ matrix.arch }}"
+          mv out/kinyctl "dist/kinyctl-linux-${{ matrix.arch }}"
       - uses: actions/upload-artifact@v7
         with:
           name: digest-${{ matrix.arch }}
@@ -135,9 +136,39 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  kinyctl-macos:
+    name: kinyctl for macOS
+    needs: [prepare, test]
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: npm ci && npm run build
+        working-directory: web
+      - run: |
+          set -euo pipefail
+          mkdir dist
+          for t in aarch64:arm64 x86_64:amd64; do
+            cargo build --release --locked --bin kinyctl --target "${t%:*}-apple-darwin"
+            cp "target/${t%:*}-apple-darwin/release/kinyctl" "dist/kinyctl-darwin-${t#*:}"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-macos
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
   merge:
     name: publish multi-arch image
-    needs: [prepare, build]
+    needs: [prepare, build, kinyctl-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -208,8 +239,8 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          chmod +x kiny-*
-          sha256sum kiny-* > SHA256SUMS
+          chmod +x kiny-* kinyctl-*
+          sha256sum kiny-* kinyctl-* > SHA256SUMS
           cat > notes.md <<NOTES
           ## Container image
 
@@ -219,7 +250,7 @@ jobs:
 
           Pin by digest: \`$IMAGE@$DIGEST\` (linux/amd64, linux/arm64)
 
-          Static musl binaries for both architectures are attached below (verify with \`SHA256SUMS\`).
+          \`kinyctl\` for Linux and macOS and the static server binaries are attached below (verify with \`SHA256SUMS\`).
           NOTES
           flags=()
           [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
@@ -230,4 +261,4 @@ jobs:
             --notes-file notes.md \
             --generate-notes \
             "${flags[@]}" \
-            kiny-linux-amd64 kiny-linux-arm64 SHA256SUMS
+            kiny-* kinyctl-* SHA256SUMS

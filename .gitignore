@@ -2,6 +2,10 @@
 /target
 **/*.rs.bk
 
+# Dashboard dependencies and build output
+/web/node_modules
+/web/dist
+
 # Local secrets / test material — never commit
 *.pem
 *.key

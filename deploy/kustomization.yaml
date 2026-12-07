@@ -1,0 +1,22 @@
+# kubectl apply -k deploy/
+#
+# Edit settings.env and policy.json, or keep your own copies in an overlay.
+# The generated ConfigMaps have a hash in their name, so a change rolls the
+# Deployment. A policy with a mistake in it keeps the new pod from starting,
+# and the old pods go on serving.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - rbac.yaml
+  - deployment.yaml
+  - access-groups
+configMapGenerator:
+  - name: kiny-settings
+    namespace: kube-system
+    envs: [settings.env]
+  - name: kiny-policy
+    namespace: kube-system
+    files: [policy.json]
+images:
+  - name: ghcr.io/sigee-min/kiny
+    newTag: 0.1.0

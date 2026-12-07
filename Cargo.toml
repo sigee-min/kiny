@@ -2,12 +2,15 @@
 name = "kiny"
 version = "0.1.0"
 edition = "2021"
-description = "Ultra-light SCIM 2.0 server + Kubernetes impersonation proxy"
+description = "Ultra-light access gateway for Kubernetes: SCIM 2.0, impersonation proxy and temporary roles across clusters"
 publish = false
 repository = "https://github.com/sigee-min/kiny"
 license = "Apache-2.0"
+rust-version = "1.91"
+default-run = "kiny"
 
 [dependencies]
+socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }
 tokio-util = { version = "0.7", default-features = false }
 hyper = { version = "1", features = ["http1", "server", "client"] }
@@ -20,11 +23,12 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 rustls-pki-types = { version = "1", features = ["std"] }
 rustls-native-certs = "0.8"
 jsonwebtoken = { version = "9", default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["raw_value"] }
 arc-swap = "1"
 subtle = { version = "2", default-features = false }
 base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 ring = "0.17"
 
 [profile.release]

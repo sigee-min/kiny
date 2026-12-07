@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kiny
+  namespace: kube-system
+automountServiceAccountToken: false
+---
+# A token that doesn't expire. To replace it, delete this Secret and run
+# add-cluster.sh again: the old token stops working at once.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kiny-token
+  namespace: kube-system
+  annotations: {kubernetes.io/service-account.name: kiny}
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kiny-impersonator
+rules:
+  - apiGroups: [""]
+    resources: ["users", "groups"]
+    verbs: ["impersonate"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kiny-impersonator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kiny-impersonator
+subjects:
+  - kind: ServiceAccount
+    name: kiny
+    namespace: kube-system

@@ -1,0 +1,31 @@
+# Applied to every cluster: what the Kubernetes groups in policy.json may do.
+# Plain RBAC, so use your own ClusterRoles and add bindings as you like.
+#
+# Don't bind anything that can read Secrets or create pods (`edit` can do
+# both) in kube-system, or cluster-wide, for people who aren't cluster admins:
+# kiny's own credentials are there.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kiny-view
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: view}
+subjects:
+  - {apiGroup: rbac.authorization.k8s.io, kind: Group, name: "kiny:view"}
+---
+# One for each namespace people work in.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kiny-edit
+  namespace: default
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: edit}
+subjects:
+  - {apiGroup: rbac.authorization.k8s.io, kind: Group, name: "kiny:edit"}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kiny-cluster-admin
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin}
+subjects:
+  - {apiGroup: rbac.authorization.k8s.io, kind: Group, name: "kiny:cluster-admin"}

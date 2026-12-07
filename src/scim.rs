@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use subtle::ConstantTimeEq;
 
 use crate::app::Shared;
-use crate::state::{Group, ScimStore, User};
+use crate::state::{Group, Raw, ScimStore, Str, User};
 use crate::sync::mutate;
 use crate::util::{json_response, new_uuid, query_get, query_params, text_response, RespBody};
 use crate::warn;
@@ -76,7 +76,11 @@ type ScimResult<T> = Result<T, ScimError>;
 
 // ---------------------------------------------------------------- HTTP glue
 
-pub async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<RespBody> {
+pub async fn handle(
+    shared: Arc<Shared>,
+    req: Request<Incoming>,
+    ip: std::net::IpAddr,
+) -> Response<RespBody> {
     match req.uri().path() {
         "/healthz" => return text_response(StatusCode::OK, "ok"),
         "/readyz" => {
@@ -101,10 +105,18 @@ pub async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Res
         );
         return r;
     }
-    match route(&shared, req).await {
+    let (method, uri) = (req.method().clone(), req.uri().clone());
+    let resp = match route(&shared, req).await {
         Ok(resp) => resp,
         Err(e) => e.into_response(),
+    };
+    if method != Method::GET {
+        let event = crate::audit::scim_event(ip, &method, uri.path(), resp.status());
+        if !shared.audit.record(&event).await {
+            crate::error!("audit log unavailable; not recorded: {event}");
+        }
     }
+    resp
 }
 
 fn authorized(shared: &Shared, req: &Request<Incoming>) -> bool {
@@ -167,28 +179,31 @@ async fn route(shared: &Shared, req: Request<Incoming>) -> ScimResult<Response<R
         (&Method::POST, ["Users"]) => {
             let body = read_json(req).await?;
             let id = new_uuid();
-            let v = mutate(shared, move |s| create_user(s, &body, &id)).await?;
+            let v = mutate(shared, None, move |s| create_user(s, &body, &id)).await?;
             ok(StatusCode::CREATED, v)
         }
         (&Method::PUT, ["Users", id]) => {
             let body = read_json(req).await?;
-            let id = id.to_string();
+            let (key, id) = (Some(*id), id.to_string());
             ok(
                 StatusCode::OK,
-                mutate(shared, move |s| replace_user(s, &id, &body)).await?,
+                mutate(shared, key, move |s| replace_user(s, &id, &body)).await?,
             )
         }
         (&Method::PATCH, ["Users", id]) => {
             let body = read_json(req).await?;
-            let id = id.to_string();
+            let (key, id) = (Some(*id), id.to_string());
             ok(
                 StatusCode::OK,
-                mutate(shared, move |s| patch_user(s, &id, &body)).await?,
+                mutate(shared, key, move |s| patch_user(s, &id, &body)).await?,
             )
         }
         (&Method::DELETE, ["Users", id]) => {
-            let id = id.to_string();
-            mutate(shared, move |s| delete_user(s, &id).map(|_| Value::Null)).await?;
+            let (key, id) = (Some(*id), id.to_string());
+            mutate(shared, key, move |s| {
+                delete_user(s, &id).map(|_| Value::Null)
+            })
+            .await?;
             no_content()
         }
 
@@ -210,29 +225,32 @@ async fn route(shared: &Shared, req: Request<Incoming>) -> ScimResult<Response<R
             let id = new_uuid();
             ok(
                 StatusCode::CREATED,
-                mutate(shared, move |s| create_group(s, &body, &id)).await?,
+                mutate(shared, None, move |s| create_group(s, &body, &id)).await?,
             )
         }
         (&Method::PUT, ["Groups", id]) => {
             let body = read_json(req).await?;
-            let id = id.to_string();
+            let (key, id) = (Some(*id), id.to_string());
             ok(
                 StatusCode::OK,
-                mutate(shared, move |s| replace_group(s, &id, &body)).await?,
+                mutate(shared, key, move |s| replace_group(s, &id, &body)).await?,
             )
         }
         (&Method::PATCH, ["Groups", id]) => {
             let body = read_json(req).await?;
-            let id = id.to_string();
-            mutate(shared, move |s| {
+            let (key, id) = (Some(*id), id.to_string());
+            mutate(shared, key, move |s| {
                 patch_group(s, &id, &body).map(|_| Value::Null)
             })
             .await?;
             no_content()
         }
         (&Method::DELETE, ["Groups", id]) => {
-            let id = id.to_string();
-            mutate(shared, move |s| delete_group(s, &id).map(|_| Value::Null)).await?;
+            let (key, id) = (Some(*id), id.to_string());
+            mutate(shared, key, move |s| {
+                delete_group(s, &id).map(|_| Value::Null)
+            })
+            .await?;
             no_content()
         }
         (_, ["Users" | "Groups", ..]) => {
@@ -303,7 +321,7 @@ fn as_nonempty_str(v: &Value, attr: &str) -> ScimResult<String> {
     }
 }
 
-fn opt_str(v: Option<&Value>) -> Option<String> {
+fn opt_str(v: Option<&Value>) -> Option<Box<str>> {
     v.and_then(Value::as_str)
         .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
         .filter(|s| !s.is_empty())
@@ -315,12 +333,12 @@ fn opt_str(v: Option<&Value>) -> Option<String> {
                 }
                 s.truncate(cut);
             }
-            s
+            s.into_boxed_str()
         })
 }
 
 fn check_user(u: &User) -> ScimResult<()> {
-    if crate::proxy::reserved(&u.user_name) {
+    if crate::state::reserved(&u.user_name) {
         return Err(ScimError::bad(
             "invalidValue",
             "userName uses a prefix reserved by Kubernetes",
@@ -422,10 +440,10 @@ pub fn user_json(u: &User) -> Value {
         v["displayName"] = json!(x);
     }
     if let Some(x) = &u.name {
-        v["name"] = x.clone();
+        v["name"] = x.to_value();
     }
     if let Some(x) = &u.emails {
-        v["emails"] = x.clone();
+        v["emails"] = x.to_value();
     }
     v
 }
@@ -443,11 +461,11 @@ pub fn list_users(store: &ScimStore, params: &[(String, String)]) -> ScimResult<
             Some((attr, val)) => match attr.to_ascii_lowercase().as_str() {
                 "username" => u.user_name.eq_ignore_ascii_case(val),
                 "externalid" => u.external_id.as_deref() == Some(val.as_str()),
-                "id" => &u.id == val,
+                "id" => *u.id == **val,
                 _ => false,
             },
         })
-        .map(user_json)
+        .map(|u| user_json(u))
         .collect();
     if let Some((attr, _)) = &filter {
         if !matches!(
@@ -469,14 +487,12 @@ fn ensure_unique_user_name(
     except_id: Option<&str>,
 ) -> ScimResult<()> {
     match store.user_by_name(user_name) {
-        Some(u) if Some(u.id.as_str()) != except_id => {
-            Err(ScimError::conflict("userName already exists"))
-        }
+        Some(u) if Some(&*u.id) != except_id => Err(ScimError::conflict("userName already exists")),
         _ => Ok(()),
     }
 }
 
-fn user_from_body(id: &str, body: &Value, default_active: bool) -> ScimResult<User> {
+fn user_from_body(id: Str, body: &Value, default_active: bool) -> ScimResult<User> {
     let user_name = as_nonempty_str(body.get("userName").unwrap_or(&Value::Null), "userName")?;
     let active = match body.get("active") {
         None | Some(Value::Null) => default_active,
@@ -485,38 +501,44 @@ fn user_from_body(id: &str, body: &Value, default_active: bool) -> ScimResult<Us
         }
     };
     Ok(User {
-        id: id.to_owned(),
+        id,
         external_id: opt_str(body.get("externalId")),
-        user_name,
+        user_name: user_name.into(),
         active,
         display_name: opt_str(body.get("displayName")),
-        name: body.get("name").filter(|v| v.is_object()).cloned(),
-        emails: body.get("emails").filter(|v| v.is_array()).cloned(),
+        name: body
+            .get("name")
+            .filter(|v| v.is_object())
+            .and_then(Raw::from_value),
+        emails: body
+            .get("emails")
+            .filter(|v| v.is_array())
+            .and_then(Raw::from_value),
     })
 }
 
 pub fn create_user(store: &mut ScimStore, body: &Value, id: &str) -> ScimResult<Value> {
-    let u = user_from_body(id, body, true)?;
+    let u = user_from_body(id.into(), body, true)?;
     check_user(&u)?;
     ensure_unique_user_name(store, &u.user_name, None)?;
     let v = user_json(&u);
-    store.users.insert(u.id.clone(), u);
+    store.users.insert(u.id.clone(), Arc::new(u));
     Ok(v)
 }
 
 pub fn replace_user(store: &mut ScimStore, id: &str, body: &Value) -> ScimResult<Value> {
     // A PUT that omits `active` must not silently re-enable a user that
     // was deactivated.
-    let current_active = store
+    let (key, current_active) = store
         .users
-        .get(id)
-        .map(|u| u.active)
+        .get_key_value(id)
+        .map(|(k, u)| (k.clone(), u.active))
         .ok_or_else(|| ScimError::not_found("user not found"))?;
-    let u = user_from_body(id, body, current_active)?;
+    let u = user_from_body(key.clone(), body, current_active)?;
     check_user(&u)?;
     ensure_unique_user_name(store, &u.user_name, Some(id))?;
     let v = user_json(&u);
-    store.users.insert(id.to_owned(), u);
+    store.users.insert(key, Arc::new(u));
     Ok(v)
 }
 
@@ -531,20 +553,22 @@ fn set_user_attr(u: &mut User, attr: &str, v: &Value) -> ScimResult<()> {
             u.active = as_bool(v)
                 .ok_or_else(|| ScimError::bad("invalidValue", "active must be boolean"))?
         }
-        "username" => u.user_name = as_nonempty_str(v, "userName")?,
+        "username" => u.user_name = as_nonempty_str(v, "userName")?.into(),
         "externalid" => u.external_id = opt_str(Some(v)),
         "displayname" => u.display_name = opt_str(Some(v)),
-        "name" => u.name = v.is_object().then(|| v.clone()),
-        "emails" => u.emails = v.is_array().then(|| v.clone()),
+        "name" => u.name = v.is_object().then(|| Raw::from_value(v)).flatten(),
+        "emails" => u.emails = v.is_array().then(|| Raw::from_value(v)).flatten(),
         sub if sub.starts_with("name.") => {
             // `a` may have had the URN prefix stripped: take the sub-attribute
             // from the same offset in the original (case-preserved) string.
             // ASCII lowercasing keeps byte offsets, so this is a char boundary.
             let key = &attr[attr.len() - sub.len() + 5..];
-            let name = u.name.get_or_insert_with(|| Value::Object(Map::new()));
-            if let Some(obj) = name.as_object_mut() {
-                obj.insert(key.to_owned(), v.clone());
-            }
+            let mut name = match u.name.as_ref().map(Raw::to_value) {
+                Some(Value::Object(m)) => m,
+                _ => Map::new(),
+            };
+            name.insert(key.to_owned(), v.clone());
+            u.name = Raw::from_value(&Value::Object(name));
         }
         // Attributes we do not model (phoneNumbers, enterprise extension,
         // emails[type eq "work"].value, ...) are accepted and ignored.
@@ -568,10 +592,10 @@ fn op_kind(op: &Value) -> ScimResult<String> {
 }
 
 pub fn patch_user(store: &mut ScimStore, id: &str, body: &Value) -> ScimResult<Value> {
-    let mut u = store
+    let (key, mut u) = store
         .users
-        .get(id)
-        .cloned()
+        .get_key_value(id)
+        .map(|(k, u)| (k.clone(), User::clone(u)))
         .ok_or_else(|| ScimError::not_found("user not found"))?;
     for op in patch_ops(body)? {
         let kind = op_kind(op)?;
@@ -615,7 +639,10 @@ pub fn patch_user(store: &mut ScimStore, id: &str, body: &Value) -> ScimResult<V
     check_user(&u)?;
     ensure_unique_user_name(store, &u.user_name, Some(id))?;
     let v = user_json(&u);
-    store.users.insert(id.to_owned(), u);
+    // Keep the old Arc when nothing changed (cheap equality, snapshot reuse).
+    if **store.users.get(id).expect("checked above") != u {
+        store.users.insert(key, Arc::new(u));
+    }
     Ok(v)
 }
 
@@ -624,7 +651,9 @@ pub fn delete_user(store: &mut ScimStore, id: &str) -> ScimResult<()> {
         return Err(ScimError::not_found("user not found"));
     }
     for g in store.groups.values_mut() {
-        g.members.remove(id);
+        if g.members.contains(id) {
+            Arc::make_mut(g).members.remove(id);
+        }
     }
     Ok(())
 }
@@ -645,7 +674,7 @@ pub fn group_json(g: &Group, store: &ScimStore, include_members: bool) -> Value 
         v["members"] = g
             .members
             .iter()
-            .map(|m| match store.users.get(m) {
+            .map(|m| match store.users.get(&**m) {
                 Some(u) => json!({"value": m, "display": u.user_name, "$ref": format!("/scim/v2/Users/{m}")}),
                 None => json!({"value": m}),
             })
@@ -679,7 +708,7 @@ pub fn list_groups(store: &ScimStore, params: &[(String, String)]) -> ScimResult
             Some((attr, val)) => match attr.to_ascii_lowercase().as_str() {
                 "displayname" => g.display_name.eq_ignore_ascii_case(val),
                 "externalid" => g.external_id.as_deref() == Some(val.as_str()),
-                _ => &g.id == val,
+                _ => *g.id == **val,
             },
         })
         .map(|g| group_json(g, store, include))
@@ -705,9 +734,9 @@ fn member_ids(v: &Value) -> ScimResult<Vec<String>> {
 
 /// Keep only references to users that exist (ids are server-assigned, so an
 /// unknown id can never become valid later).
-fn known_members(store: &ScimStore, ids: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+fn known_members(store: &ScimStore, ids: impl IntoIterator<Item = String>) -> BTreeSet<Str> {
     ids.into_iter()
-        .filter(|id| store.users.contains_key(id))
+        .filter_map(|id| store.user_key(&id))
         .collect()
 }
 
@@ -717,20 +746,21 @@ fn ensure_unique_group_name(
     except_id: Option<&str>,
 ) -> ScimResult<()> {
     match store.group_by_name(name) {
-        Some(g) if Some(g.id.as_str()) != except_id => {
+        Some(g) if Some(&*g.id) != except_id => {
             Err(ScimError::conflict("displayName already exists"))
         }
         _ => Ok(()),
     }
 }
 
-fn group_from_body(store: &ScimStore, id: &str, body: &Value) -> ScimResult<Group> {
+fn group_from_body(store: &ScimStore, id: Str, body: &Value) -> ScimResult<Group> {
     Ok(Group {
-        id: id.to_owned(),
+        id,
         display_name: as_nonempty_str(
             body.get("displayName").unwrap_or(&Value::Null),
             "displayName",
-        )?,
+        )?
+        .into(),
         external_id: opt_str(body.get("externalId")),
         members: known_members(
             store,
@@ -740,21 +770,23 @@ fn group_from_body(store: &ScimStore, id: &str, body: &Value) -> ScimResult<Grou
 }
 
 pub fn create_group(store: &mut ScimStore, body: &Value, id: &str) -> ScimResult<Value> {
-    let g = group_from_body(store, id, body)?;
+    let g = group_from_body(store, id.into(), body)?;
     ensure_unique_group_name(store, &g.display_name, None)?;
     let v = group_json(&g, store, true);
-    store.groups.insert(g.id.clone(), g);
+    store.groups.insert(g.id.clone(), Arc::new(g));
     Ok(v)
 }
 
 pub fn replace_group(store: &mut ScimStore, id: &str, body: &Value) -> ScimResult<Value> {
-    if !store.groups.contains_key(id) {
-        return Err(ScimError::not_found("group not found"));
-    }
-    let g = group_from_body(store, id, body)?;
+    let key = store
+        .groups
+        .get_key_value(id)
+        .map(|(k, _)| k.clone())
+        .ok_or_else(|| ScimError::not_found("group not found"))?;
+    let g = group_from_body(store, key.clone(), body)?;
     ensure_unique_group_name(store, &g.display_name, Some(id))?;
     let v = group_json(&g, store, true);
-    store.groups.insert(id.to_owned(), g);
+    store.groups.insert(key, Arc::new(g));
     Ok(v)
 }
 
@@ -778,10 +810,10 @@ fn member_value_filter(path: &str) -> ScimResult<Option<String>> {
 }
 
 pub fn patch_group(store: &mut ScimStore, id: &str, body: &Value) -> ScimResult<()> {
-    let mut g = store
+    let (key, mut g) = store
         .groups
-        .get(id)
-        .cloned()
+        .get_key_value(id)
+        .map(|(k, g)| (k.clone(), Group::clone(g)))
         .ok_or_else(|| ScimError::not_found("group not found"))?;
     for op in patch_ops(body)? {
         let kind = op_kind(op)?;
@@ -804,7 +836,7 @@ pub fn patch_group(store: &mut ScimStore, id: &str, body: &Value) -> ScimResult<
                 })?;
                 for (k, v) in obj {
                     match k.to_ascii_lowercase().as_str() {
-                        "displayname" => g.display_name = as_nonempty_str(v, "displayName")?,
+                        "displayname" => g.display_name = as_nonempty_str(v, "displayName")?.into(),
                         "externalid" => g.external_id = opt_str(Some(v)),
                         "members" => {
                             let ids = known_members(store, member_ids(v)?);
@@ -822,12 +854,13 @@ pub fn patch_group(store: &mut ScimStore, id: &str, body: &Value) -> ScimResult<
                 if let Some(member) = member_value_filter(p)? {
                     match kind.as_str() {
                         "remove" => {
-                            g.members.remove(&member);
+                            g.members.remove(member.as_str());
                         }
-                        "add" | "replace" if store.users.contains_key(&member) => {
-                            g.members.insert(member);
+                        "add" | "replace" => {
+                            if let Some(k) = store.user_key(&member) {
+                                g.members.insert(k);
+                            }
                         }
-                        "add" | "replace" => {}
                         _ => {
                             return Err(ScimError::bad(
                                 "invalidSyntax",
@@ -848,12 +881,12 @@ pub fn patch_group(store: &mut ScimStore, id: &str, body: &Value) -> ScimResult<
                             g.members.clear();
                         } else {
                             for m in ids {
-                                g.members.remove(&m);
+                                g.members.remove(m.as_str());
                             }
                         }
                     }
                     ("add" | "replace", "displayname") => {
-                        g.display_name = as_nonempty_str(value, "displayName")?
+                        g.display_name = as_nonempty_str(value, "displayName")?.into()
                     }
                     ("add" | "replace", "externalid") => g.external_id = opt_str(Some(value)),
                     ("remove", "externalid") => g.external_id = None,
@@ -874,7 +907,9 @@ pub fn patch_group(store: &mut ScimStore, id: &str, body: &Value) -> ScimResult<
         }
     }
     ensure_unique_group_name(store, &g.display_name, Some(id))?;
-    store.groups.insert(id.to_owned(), g);
+    if **store.groups.get(id).expect("checked above") != g {
+        store.groups.insert(key, Arc::new(g));
+    }
     Ok(())
 }
 
@@ -988,8 +1023,11 @@ mod tests {
                                    {"op": "add", "path": "name.givenName", "value": "Alice"}]}),
         )
         .unwrap();
-        assert_eq!(s.users["u1"].user_name, "alice2@x.com");
-        assert_eq!(s.users["u1"].name.as_ref().unwrap()["givenName"], "Alice");
+        assert_eq!(&*s.users["u1"].user_name, "alice2@x.com");
+        assert_eq!(
+            s.users["u1"].name.as_ref().unwrap().to_value()["givenName"],
+            "Alice"
+        );
         let e = patch_user(
             &mut s,
             "u1",
@@ -1014,10 +1052,7 @@ mod tests {
     fn group_patch_members() {
         let mut s = seeded();
         patch_group(&mut s, "g1", &json!({"Operations": [{"op": "add", "path": "members", "value": [{"value": "u2"}, {"value": "ghost"}]}]})).unwrap();
-        assert_eq!(
-            s.groups["g1"].members,
-            ["u1".to_string(), "u2".to_string()].into()
-        );
+        assert_eq!(s.groups["g1"].members, ["u1".into(), "u2".into()].into());
         // Okta-style removal with value filter
         patch_group(
             &mut s,
@@ -1025,13 +1060,13 @@ mod tests {
             &json!({"Operations": [{"op": "remove", "path": "members[value eq \"u1\"]"}]}),
         )
         .unwrap();
-        assert_eq!(s.groups["g1"].members, ["u2".to_string()].into());
+        assert_eq!(s.groups["g1"].members, ["u2".into()].into());
         // Entra-style removal with value array
         patch_group(&mut s, "g1", &json!({"Operations": [{"op": "Remove", "path": "members", "value": [{"value": "u2"}]}]})).unwrap();
         assert!(s.groups["g1"].members.is_empty());
         // replace members + rename without path
         patch_group(&mut s, "g1", &json!({"Operations": [{"op": "replace", "value": {"displayName": "ops", "members": [{"value": "u1"}]}}]})).unwrap();
-        assert_eq!(s.groups["g1"].display_name, "ops");
+        assert_eq!(&*s.groups["g1"].display_name, "ops");
         assert_eq!(s.groups["g1"].members.len(), 1);
         patch_group(
             &mut s,
@@ -1046,7 +1081,7 @@ mod tests {
             &json!({"Operations": [{"op": "replace", "path": "displayName", "value": "sre"}]}),
         )
         .unwrap();
-        assert_eq!(s.groups["g1"].display_name, "sre");
+        assert_eq!(&*s.groups["g1"].display_name, "sre");
     }
 
     #[test]
@@ -1077,7 +1112,10 @@ mod tests {
         patch_user(&mut s, "u1", &json!({"Operations": [{"op": "add",
             "path": "urn:ietf:params:scim:schemas:core:2.0:User:name.familyName", "value": "Doe"}]}))
         .unwrap();
-        assert_eq!(s.users["u1"].name.as_ref().unwrap()["familyName"], "Doe");
+        assert_eq!(
+            s.users["u1"].name.as_ref().unwrap().to_value()["familyName"],
+            "Doe"
+        );
     }
 
     #[test]
