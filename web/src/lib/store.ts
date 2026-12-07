@@ -16,11 +16,10 @@ export type Me = {
   user: string; groups: string[]; now: number; grants: Request[]; roles: Role[]; give: Role[]; clusters: Cluster[]
   version: string; approver: boolean; reader: boolean; admin: boolean
 }
-export type View = 'home' | 'activity' | 'people' | 'system' | 'request'
+export type View = 'access' | 'clusters' | 'approvals' | 'activity' | 'users' | 'groups' | 'status' | 'log' | 'request'
 export type Draft = { give: boolean; role: string | null; clusters: string[]; duration: number; reason: string; user: string | null }
 
 const empty: Draft = { give: false, role: null, clusters: [], duration: 3600, reason: '', user: null }
-const wide = matchMedia('(min-width: 1200px)')
 
 const initial = {
   me: null as Me | null,
@@ -28,15 +27,12 @@ const initial = {
   /** Set while nobody is logged in. */
   out: null as null | { message?: Key; error?: string },
   offline: false,
-  view: 'home' as View,
+  view: 'access' as View,
   id: '' as string,
   draft: empty,
   sheet: false,
   palette: false,
   handover: null as Request | null,
-  /** Counts up when the composer was filled in and should be looked at. */
-  nudge: 0,
-  wide: wide.matches,
 }
 export type State = typeof initial
 let state: State = initial
@@ -50,7 +46,6 @@ const subscribe = (f: () => void) => { listeners.add(f); return () => { listener
 export const useStore = () => useSyncExternalStore(subscribe, get)
 /** For pages that are only there while somebody is logged in. */
 export const useMe = () => { const s = useStore(); return { ...s, me: s.me! } }
-wide.addEventListener('change', () => set({ wide: wide.matches }))
 
 // Storage can be unavailable; nothing here depends on it.
 export const keep = (store: 'localStorage' | 'sessionStorage', k: string, v: string | null) => {
@@ -83,6 +78,8 @@ export const serverNow = () => Date.now() / 1000 + skew
 export const isOpen = (r: Request) => r.status === 'pending' || r.status === 'approved'
 export const words = (r: Request) => ({ user: r.user, role: r.role, clusters: r.clusters.join(', ') })
 export const kubectl = (cluster: string) => `kubectl --context kiny-${cluster} get pods`
+/** My grants, the first to end first, and what I am waiting for. */
+export const own = (me: Me, requests: Request[]) => [...[...me.grants].sort((a, b) => a.expires_at! - b.expires_at!), ...requests.filter((r) => r.user === me.user && r.status === 'pending')]
 export const waiting = (requests: Request[]) => requests.filter((r) => r.can.includes('approve')).sort((a, b) => a.created_at - b.created_at)
 
 /** Resolves to whether it worked, once the pages show the result. */
@@ -121,8 +118,7 @@ export const clear = () => edit({ ...empty, give: state.draft.give })
 /** Fills the composer in and shows it. */
 export function compose(p: Partial<Draft> = {}) {
   if (!state.me) return
-  const beside = state.wide && state.view === 'home'
-  set({ draft: settle({ ...empty, ...p }, state.me), sheet: !beside, palette: false, nudge: state.nudge + 1 })
+  set({ draft: settle({ ...empty, ...p }, state.me), sheet: true, palette: false })
 }
 
 const STEPS = [300, 600, 900, 1800, 3600, 7200, 14400, 28800, 86400, 259200, 604800]
@@ -140,9 +136,9 @@ export async function askNotify() {
   set({})
   live()
 }
-/** `here`: the page for it shows it anyway, without getting in the way. */
-function tell(text: string, hash: string, here: boolean) {
-  if (!here || state.view !== 'home') toast(text, { href: hash })
+/** `page`: shows it anyway, without getting in the way. */
+function tell(text: string, hash: string, page?: View) {
+  if (state.view !== page) toast(text, { href: hash })
   if (!document.hidden || !notifying()) return
   try {
     const n = new Notification('kiny', { body: text, tag: hash })
@@ -165,7 +161,7 @@ function news({ me, requests }: { me: Me; requests: Request[] }) {
       if (r.status === 'denied') text = '{role} on {clusters} was denied'
       if (r.status === 'revoked') text = '{role} on {clusters} was revoked'
     }
-    if (text) tell(t(text, words(r)), `#request/${r.id}`, !own)
+    if (text) tell(t(text, words(r)), `#request/${r.id}`, own ? undefined : 'approvals')
   }
   first = false
 }
@@ -176,7 +172,7 @@ setInterval(() => {
   for (const g of state.me.grants) {
     if (g.duration > 600 && left(g) < 300 && left(g) > 0 && !warned.has(g.id)) {
       warned.add(g.id)
-      tell(t('{role} on {clusters} ends in {time}', { ...words(g), time: span(left(g)) }), '#home', true)
+      tell(t('{role} on {clusters} ends in {time}', { ...words(g), time: span(left(g)) }), '#access', 'access')
     }
   }
   const over = [...state.me.grants, ...state.requests].filter((r) => r.status === 'approved' && left(r) <= 0 && !ended.has(r.id))
@@ -267,12 +263,14 @@ async function live() {
 
 // ------------------------------------------------------------------- start
 
-export const pages = (me: Me): View[] => ['home', 'activity', ...(me.reader ? (['people', 'system'] as const) : [])]
-export const TITLES: Record<View, Key> = { home: 'Home', activity: 'Activity', people: 'People', system: 'System', request: 'Request' }
+/** One subject each. */
+export const pages = (me: Me): View[] => ['access', 'clusters', ...(me.approver || me.give.length ? (['approvals'] as const) : []), 'activity']
+export const adminPages = (me: Me): View[] => (me.reader ? ['users', 'groups', 'status', 'log'] : [])
+export const TITLES: Record<View, Key> = { access: 'My access', clusters: 'Clusters', approvals: 'Approvals', activity: 'Activity', users: 'Users', groups: 'Groups', status: 'Status', log: 'Access log', request: 'Request' }
 function route(me: Me): Pick<State, 'view' | 'id'> {
   const [v, id = ''] = location.hash.slice(1).split('/')
   if (v === 'request' && id) return { view: 'request', id }
-  return { view: pages(me).find((p) => p === v) || 'home', id }
+  return { view: [...pages(me), ...adminPages(me)].find((p) => p === v) || 'access', id }
 }
 
 export async function choose(code: Lang) {

@@ -11,10 +11,13 @@ const icon = (d: string, extra?: ReactNode) => (props: Props) => (
   </svg>
 )
 
-export const HomeIcon = icon('M4 10.6 12 4l8 6.6V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z', dot(12, 14, 1.9))
 export const ActivityIcon = icon('M20 12a8 8 0 1 1-2.6-5.9M12 7.8V12l2.8 1.9', dot(19.2, 6.6))
 export const PeopleIcon = icon('M9 11.2a3.4 3.4 0 1 0 0-6.8 3.4 3.4 0 0 0 0 6.8zM3 19.6c0-3.2 2.7-5.2 6-5.2s6 2 6 5.2M17.6 14.6c2 .6 3.4 2.3 3.4 4.6', dot(17.2, 9, 2))
-export const SystemIcon = icon('M6 4.5h12a2 2 0 0 1 2 2V9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2zM6 13h12a2 2 0 0 1 2 2v2.5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V15a2 2 0 0 1 2-2zM12 7.8h4.5M12 16.3h4.5', <>{dot(7.6, 7.8)}{dot(7.6, 16.3)}</>)
+export const ClustersIcon = icon('M6 4.5h12a2 2 0 0 1 2 2V9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2zM6 13h12a2 2 0 0 1 2 2v2.5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V15a2 2 0 0 1 2-2zM12 7.8h4.5M12 16.3h4.5', <>{dot(7.6, 7.8)}{dot(7.6, 16.3)}</>)
+export const ApprovalsIcon = icon('M19.5 11.5V17a2.5 2.5 0 0 1-2.5 2.5H7A2.5 2.5 0 0 1 4.5 17V7A2.5 2.5 0 0 1 7 4.5h7M8.5 11.5l3 3 7-8')
+export const GroupsIcon = icon('M12 9.5a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 20a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 20a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM10.4 9.1l-2.8 5.3M13.6 9.1l2.8 5.3')
+export const StatusIcon = icon('M3.5 12.5H7l2.5-7 4.5 13 2.5-6h1.5', dot(20, 12.5))
+export const LogIcon = icon('M9.5 6.5h10M9.5 12h10M9.5 17.5h7', <>{dot(5.2, 6.5)}{dot(5.2, 12)}{dot(5.2, 17.5)}</>)
 export const SearchIcon = icon('M10.8 17.6a6.8 6.8 0 1 0 0-13.6 6.8 6.8 0 0 0 0 13.6zM15.8 15.8 20 20')
 export const CopyIcon = icon('M10 8.5h8a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 8.5 18v-8A1.5 1.5 0 0 1 10 8.5zM5.5 15.5A1.5 1.5 0 0 1 4.5 14V6A1.5 1.5 0 0 1 6 4.5h8a1.5 1.5 0 0 1 1.5 1')
 export const ExtendIcon = icon('M19.5 12.8A7.6 7.6 0 1 1 12 4.5M12 8.3v4l2.5 1.7M18 3.5v5M15.5 6h5')
@@ -34,6 +37,7 @@ export const CheckIcon = icon('M5.5 12.5 10 17l8.5-9.5')
 export const XIcon = icon('M6.5 6.5l11 11M17.5 6.5l-11 11')
 export const ChevronDownIcon = icon('M7 10l5 5 5-5')
 export const ChevronUpIcon = icon('M7 14l5-5 5 5')
+export const ChevronLeftIcon = icon('M14 7l-5 5 5 5')
 export const ChevronRightIcon = icon('M10 7l5 5-5 5')
 export const PanelLeftIcon = icon('M6 5h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM9.5 5v14')
 

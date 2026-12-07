@@ -108,7 +108,7 @@ metadata:
   namespace: kube-system
 spec:
   # Works on any cluster: https://<node>:30443. With MetalLB or another load
-  # balancer use `type: LoadBalancer`; see the README for Ingress and Gateway.
+  # balancer use `type: LoadBalancer`; see docs/reference.md for Ingress and Gateway.
   type: NodePort
   selector: {app: kiny}
   ports:

@@ -13,25 +13,12 @@ export function Rows({ className, ...props }: ComponentProps<'ul'>) {
   return <ul ref={ref} className={cn('divide-y overflow-hidden rounded-lg border bg-card', className)} {...props} />
 }
 
-export function Section({ title, count, hot, aside, children }: { title: string; count?: number; hot?: boolean; aside?: ReactNode; children: ReactNode }) {
-  return (
-    <section className="animate-in duration-200 fade-in-0">
-      <div className="mb-2 flex min-h-7 items-center gap-2">
-        <h2 className="text-[0.8125rem] font-medium text-muted-foreground">{title}</h2>
-        {count !== undefined && <span className={cn('rounded-full px-1.5 text-xs leading-4.5 tabular-nums', hot ? 'bg-brand-dot font-medium text-[#33230a]' : 'bg-muted text-muted-foreground')}>{count}</span>}
-        <div className="ml-auto flex items-center gap-2">{aside}</div>
-      </div>
-      {children}
-    </section>
-  )
-}
-
 export const Tag = ({ className, ...props }: ComponentProps<'span'>) => <span className={cn('inline-flex rounded-[5px] bg-muted px-1.5 py-px text-xs leading-4.5', className)} {...props} />
 export function Tags({ of }: { of?: string[] }) {
   if (!of?.length) return <span className="text-muted-foreground">–</span>
   return <span className="inline-flex flex-wrap gap-1">{of.map((x) => <Tag key={x}>{x}</Tag>)}</span>
 }
-export const None = ({ children }: { children: ReactNode }) => <p className="rounded-lg border border-dashed px-3 py-6 text-center text-muted-foreground">{children}</p>
+export const None = ({ children }: { children: ReactNode }) => <p className="rounded-lg border border-dashed px-3 py-12 text-center text-muted-foreground">{children}</p>
 
 export function useNow(active = true) {
   const [now, tick] = useState(serverNow)
@@ -63,7 +50,7 @@ export function Hint({ text, children }: { text: string; children: React.ReactEl
   )
 }
 
-export function CopyButton({ text, label, className }: { text: string; label: string; className?: string }) {
+export function CopyButton({ text, label, children }: { text: string; label: string; children?: ReactNode }) {
   const [done, setDone] = useState(false)
   useEffect(() => {
     if (!done) return
@@ -72,8 +59,8 @@ export function CopyButton({ text, label, className }: { text: string; label: st
   }, [done])
   return (
     <Hint text={done ? t('Copied') : label}>
-      <Button variant="ghost" size="icon-sm" aria-label={label} className={cn('text-muted-foreground', className)} onClick={() => navigator.clipboard.writeText(text).then(() => setDone(true), report)}>
-        {done ? <CheckIcon className="animate-in text-primary duration-150 zoom-in-50" /> : <CopyIcon />}
+      <Button variant={children ? 'outline' : 'ghost'} size={children ? 'sm' : 'icon-sm'} aria-label={label} className={cn(!children && 'text-muted-foreground')} onClick={() => navigator.clipboard.writeText(text).then(() => setDone(true), report)}>
+        {done ? <CheckIcon className="animate-in text-primary duration-150 zoom-in-50" /> : <CopyIcon />}{children}
       </Button>
     </Hint>
   )
