@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: e2e-idp
+  namespace: kube-system
+  labels: {app: e2e-idp}
+spec:
+  containers:
+    - name: idp
+      image: python:3-alpine
+      imagePullPolicy: IfNotPresent
+      command: [python, /idp/idp.py, /idp/key.json]
+      volumeMounts: [{name: idp, mountPath: /idp}]
+  volumes:
+    - {name: idp, secret: {secretName: e2e-idp}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: e2e-idp
+  namespace: kube-system
+spec:
+  type: NodePort
+  selector: {app: e2e-idp}
+  ports: [{port: 19000, nodePort: 30900}]

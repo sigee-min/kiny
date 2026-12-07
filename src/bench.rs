@@ -176,10 +176,12 @@ fn bench_request_path() {
     let base = request_headers();
     let iters = 200_000u32;
     // Warm up the session map so the steady state is measured.
-    let _ = crate::proxy::authorize(
-        || snap.load().lookup("USER1234@company.com").cloned(),
-        &sessions,
-    );
+    let policy = crate::access::Policy::parse(b"{}").unwrap();
+    let (cluster, key) = (&policy.clusters[0], "local".into());
+    let authorize = |name: &str| {
+        crate::proxy::authorize(|| snap.load_full(), &sessions, name, cluster, &key).unwrap()
+    };
+    authorize("USER1234@company.com");
     let (t, a0) = (Instant::now(), allocs());
     for i in 0..iters {
         let name = if i % 2 == 0 {
@@ -187,13 +189,17 @@ fn bench_request_path() {
         } else {
             "user1234@company.com"
         };
-        let (access, cancel) =
-            crate::proxy::authorize(|| snap.load().lookup(black_box(name)).cloned(), &sessions)
-                .unwrap();
+        let (now, access, cancel) = authorize(black_box(name));
         let mut h = base.clone();
         crate::proxy::sanitize_request_headers(&mut h, false);
-        crate::proxy::inject_identity(&mut h, &access, auth.clone()).unwrap();
-        let u = up.uri(&uri).unwrap();
+        crate::proxy::inject_identity(
+            &mut h,
+            &access,
+            now.granted_groups(&access, "local"),
+            auth.clone(),
+        )
+        .unwrap();
+        let u = up.uri(uri.path_and_query().unwrap(), 0).unwrap();
         black_box((h, u, cancel));
     }
     report("request path (lookup..upstream uri)", iters, t, a0);
@@ -236,7 +242,7 @@ fn bench_write_path() {
         )
         .unwrap();
         black_box(next == snap.raw);
-        let body = crate::kube::patch_body(&next, "12345").unwrap();
+        let body = crate::kube::patch_body(&next, &snap.raw, "12345").unwrap();
         let rv = crate::kube::patched_rv(echoed.as_bytes()).unwrap();
         let new = StateSnapshot::build_from(Some(&snap), next, rv, &icfg);
         black_box(crate::state::revoked_users(&snap, &new));
@@ -262,7 +268,7 @@ fn bench_write_path() {
         &json!({"Operations": [{"op": "replace", "path": "active", "value": false}]}),
     )
     .unwrap();
-    let body = crate::kube::patch_body(&next, "1").unwrap();
+    let body = crate::kube::patch_body(&next, &snap.raw, "1").unwrap();
     drop(next);
     black_box(body);
     println!(
@@ -279,8 +285,8 @@ fn bench_write_path() {
     );
 }
 
-/// Random v4-style ids (incompressible, like a real IdP) at 6000 users,
-/// 60 groups x 300 members: steady-state and transient heap.
+/// Random v4-style ids (incompressible, like a real IdP) at `BENCH_USERS`
+/// (default 6000) users, 60 groups of 5% each: steady-state and transient heap.
 #[test]
 #[ignore]
 fn bench_realistic_heap() {
@@ -299,7 +305,7 @@ fn bench_realistic_heap() {
             &h[20..]
         )
     };
-    let n = 6000;
+    let n: usize = std::env::var("BENCH_USERS").map_or(6000, |v| v.parse().unwrap());
     let mut s = ScimStore::default();
     let mut ids = Vec::new();
     for i in 0..n {
@@ -316,10 +322,14 @@ fn bench_realistic_heap() {
         ids.push(id);
     }
     for g in 0..60 {
-        let members: Vec<_> = (0..n)
-            .filter(|i| i % 20 == g % 20)
-            .map(|i| json!({"value": ids[i]}))
-            .collect();
+        // Random members: evenly spaced ones would flatter the gap encoding.
+        let mut picked = std::collections::BTreeSet::new();
+        while picked.len() < n / 20 {
+            let mut b = [0u8; 4];
+            rng.fill(&mut b).unwrap();
+            picked.insert(u32::from_le_bytes(b) as usize % n);
+        }
+        let members: Vec<_> = picked.iter().map(|&i| json!({"value": ids[i]})).collect();
         crate::scim::create_group(
             &mut s,
             &json!({"displayName": format!("team-{g:02}"), "members": members}),
@@ -353,7 +363,7 @@ fn bench_realistic_heap() {
     let (store, rv) = crate::kube::decode_secret(secret.as_bytes()).unwrap();
     let snap = StateSnapshot::build(store, rv, &icfg);
     println!(
-        "{n} users, 18000 memberships: {} KiB stored, {} KiB live snapshot",
+        "{n} users, 3 groups each: {} KiB stored, {} KiB live snapshot",
         gz.len() / 1024,
         (live() - l0) / 1024
     );
@@ -366,7 +376,7 @@ fn bench_realistic_heap() {
         "gx",
     )
     .unwrap();
-    let body = crate::kube::patch_body(&next, "1").unwrap();
+    let body = crate::kube::patch_body(&next, &snap.raw, "1").unwrap();
     let new = StateSnapshot::build_from(Some(&snap), next, "2".into(), &icfg);
     black_box((body, &new));
     println!("write: peak +{} KiB", (PEAK.with(Cell::get) - base) / 1024);

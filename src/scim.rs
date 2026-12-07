@@ -76,7 +76,11 @@ type ScimResult<T> = Result<T, ScimError>;
 
 // ---------------------------------------------------------------- HTTP glue
 
-pub async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<RespBody> {
+pub async fn handle(
+    shared: Arc<Shared>,
+    req: Request<Incoming>,
+    ip: std::net::IpAddr,
+) -> Response<RespBody> {
     match req.uri().path() {
         "/healthz" => return text_response(StatusCode::OK, "ok"),
         "/readyz" => {
@@ -101,10 +105,18 @@ pub async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Res
         );
         return r;
     }
-    match route(&shared, req).await {
+    let (method, uri) = (req.method().clone(), req.uri().clone());
+    let resp = match route(&shared, req).await {
         Ok(resp) => resp,
         Err(e) => e.into_response(),
+    };
+    if method != Method::GET {
+        let event = crate::audit::scim_event(ip, &method, uri.path(), resp.status());
+        if !shared.audit.record(&event).await {
+            crate::error!("audit log unavailable; not recorded: {event}");
+        }
     }
+    resp
 }
 
 fn authorized(shared: &Shared, req: &Request<Incoming>) -> bool {
@@ -167,28 +179,31 @@ async fn route(shared: &Shared, req: Request<Incoming>) -> ScimResult<Response<R
         (&Method::POST, ["Users"]) => {
             let body = read_json(req).await?;
             let id = new_uuid();
-            let v = mutate(shared, move |s| create_user(s, &body, &id)).await?;
+            let v = mutate(shared, None, move |s| create_user(s, &body, &id)).await?;
             ok(StatusCode::CREATED, v)
         }
         (&Method::PUT, ["Users", id]) => {
             let body = read_json(req).await?;
-            let id = id.to_string();
+            let (key, id) = (Some(*id), id.to_string());
             ok(
                 StatusCode::OK,
-                mutate(shared, move |s| replace_user(s, &id, &body)).await?,
+                mutate(shared, key, move |s| replace_user(s, &id, &body)).await?,
             )
         }
         (&Method::PATCH, ["Users", id]) => {
             let body = read_json(req).await?;
-            let id = id.to_string();
+            let (key, id) = (Some(*id), id.to_string());
             ok(
                 StatusCode::OK,
-                mutate(shared, move |s| patch_user(s, &id, &body)).await?,
+                mutate(shared, key, move |s| patch_user(s, &id, &body)).await?,
             )
         }
         (&Method::DELETE, ["Users", id]) => {
-            let id = id.to_string();
-            mutate(shared, move |s| delete_user(s, &id).map(|_| Value::Null)).await?;
+            let (key, id) = (Some(*id), id.to_string());
+            mutate(shared, key, move |s| {
+                delete_user(s, &id).map(|_| Value::Null)
+            })
+            .await?;
             no_content()
         }
 
@@ -210,29 +225,32 @@ async fn route(shared: &Shared, req: Request<Incoming>) -> ScimResult<Response<R
             let id = new_uuid();
             ok(
                 StatusCode::CREATED,
-                mutate(shared, move |s| create_group(s, &body, &id)).await?,
+                mutate(shared, None, move |s| create_group(s, &body, &id)).await?,
             )
         }
         (&Method::PUT, ["Groups", id]) => {
             let body = read_json(req).await?;
-            let id = id.to_string();
+            let (key, id) = (Some(*id), id.to_string());
             ok(
                 StatusCode::OK,
-                mutate(shared, move |s| replace_group(s, &id, &body)).await?,
+                mutate(shared, key, move |s| replace_group(s, &id, &body)).await?,
             )
         }
         (&Method::PATCH, ["Groups", id]) => {
             let body = read_json(req).await?;
-            let id = id.to_string();
-            mutate(shared, move |s| {
+            let (key, id) = (Some(*id), id.to_string());
+            mutate(shared, key, move |s| {
                 patch_group(s, &id, &body).map(|_| Value::Null)
             })
             .await?;
             no_content()
         }
         (&Method::DELETE, ["Groups", id]) => {
-            let id = id.to_string();
-            mutate(shared, move |s| delete_group(s, &id).map(|_| Value::Null)).await?;
+            let (key, id) = (Some(*id), id.to_string());
+            mutate(shared, key, move |s| {
+                delete_group(s, &id).map(|_| Value::Null)
+            })
+            .await?;
             no_content()
         }
         (_, ["Users" | "Groups", ..]) => {

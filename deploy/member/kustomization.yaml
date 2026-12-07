@@ -1,0 +1,7 @@
+# What another cluster needs so that kiny can relay requests to it. Nothing
+# runs there. `deploy/add-cluster.sh` applies this and stores the credentials.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - member.yaml
+  - ../access-groups

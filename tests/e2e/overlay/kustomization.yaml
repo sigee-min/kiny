@@ -1,0 +1,41 @@
+# The shipped manifests, pointed at the test IdP.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../deploy
+  - idp.yaml
+  - ../shell
+configMapGenerator:
+  - name: kiny-settings
+    namespace: kube-system
+    behavior: merge
+    literals:
+      - PUBLIC_URL=https://localhost:18443
+      - OIDC_ISSUER_URL=http://localhost:19000
+      - STATE_MAX_STALENESS_SECONDS=90
+      - WEBHOOK_URL_FILE=/webhook/url
+  - name: kiny-policy
+    namespace: kube-system
+    behavior: replace
+    files: [policy.json]
+images:
+  - name: ghcr.io/sigee-min/kiny
+    newName: kiny
+    newTag: e2e
+patches:
+  - target: {kind: Deployment, name: kiny}
+    patch: |
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
+      - op: add
+        path: /spec/template/spec/containers/-
+        value:
+          name: idp
+          image: python:3-alpine
+          imagePullPolicy: IfNotPresent
+          command: [python, /idp/idp.py, /idp/key.json]
+          volumeMounts: [{name: idp, mountPath: /idp}]
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: idp, secret: {secretName: e2e-idp}}

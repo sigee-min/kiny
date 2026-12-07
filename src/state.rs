@@ -16,12 +16,19 @@ use serde_json::value::RawValue;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::access::{AccessDoc, Cluster, Policy};
+
 /// Shared immutable string.
 pub type Str = Arc<str>;
 
 fn yes() -> bool {
     true
 }
+
+/// Kubernetes groups starting with this only come from the policy. A SCIM
+/// group of that name is ignored: whoever can name groups in the IdP could
+/// otherwise take a role's access without asking for it.
+pub const POLICY_PREFIX: &str = "kiny:";
 
 /// Name prefixes that carry built-in privileges: `system:` (system:masters,
 /// system:serviceaccount:..., node and controller identities) and
@@ -73,6 +80,10 @@ pub struct ScimStore {
     pub users: BTreeMap<Str, Arc<User>>,
     #[serde(default)]
     pub groups: BTreeMap<Str, Arc<Group>>,
+    /// Access requests and grants. Stored under their own key of the same
+    /// Secret (see `kube`), so `state.json` does not change shape.
+    #[serde(skip)]
+    pub access: Arc<AccessDoc>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,13 +105,25 @@ pub struct User {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Group {
+pub struct Group<M = BTreeSet<Str>> {
     pub id: Str,
     pub display_name: Str,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<Box<str>>,
     #[serde(default)]
-    pub members: BTreeSet<Str>,
+    pub members: M,
+}
+
+impl<M> Group<M> {
+    /// The same group with its members in another representation.
+    pub fn with_members<N>(&self, members: N) -> Group<N> {
+        Group {
+            id: self.id.clone(),
+            display_name: self.display_name.clone(),
+            external_id: self.external_id.clone(),
+            members,
+        }
+    }
 }
 
 impl ScimStore {
@@ -128,7 +151,7 @@ impl ScimStore {
     /// drop member references to users that do not exist. Records that are
     /// already linked are left alone (not copied).
     pub fn intern(&mut self) {
-        let ScimStore { users, groups } = self;
+        let ScimStore { users, groups, .. } = self;
         for (k, u) in users.iter_mut() {
             if !Arc::ptr_eq(&u.id, k) {
                 Arc::make_mut(u).id = k.clone();
@@ -178,6 +201,7 @@ impl ScimStore {
 pub struct IdentityCfg {
     pub group_prefix: String,
     pub system_authenticated: bool,
+    pub policy: Policy,
 }
 
 /// Everything the proxy needs per request, pre-rendered as header values so
@@ -196,15 +220,28 @@ pub struct UserAccess {
     pub group_headers: Box<[HeaderValue]>,
 }
 
+/// A temporary grant, ready to be added to a request to one of its clusters.
+#[derive(Clone, Debug)]
+pub struct Grant {
+    pub user_id: Str,
+    pub request_id: String,
+    pub clusters: Vec<Str>,
+    pub groups: Vec<HeaderValue>,
+}
+
 /// Immutable, read-optimised view of the state. Swapped atomically.
 #[derive(Debug, Default)]
 pub struct StateSnapshot {
     /// ASCII-lowercased userName -> access. Must fold exactly like
     /// `ScimStore::user_by_name` (the uniqueness check), or two distinct
     /// users could collide here (e.g. "\u{212A}" lowercases to "k").
-    by_login: HashMap<Str, Arc<UserAccess>>,
+    pub by_login: HashMap<Str, Arc<UserAccess>>,
     pub raw: ScimStore,
     pub resource_version: String,
+    /// Every temporary grant in force.
+    pub grants: Vec<Grant>,
+    /// When the first of them ends and the snapshot must be rebuilt.
+    pub next_expiry: Option<u64>,
 }
 
 const STACK_LOGIN: usize = 256;
@@ -231,6 +268,17 @@ impl StateSnapshot {
         resource_version: String,
         id: &IdentityCfg,
     ) -> Self {
+        Self::build_at(prev, raw, resource_version, id, crate::util::unix_now())
+    }
+
+    /// `build_from` with the grants in force at `now`.
+    pub fn build_at(
+        prev: Option<&StateSnapshot>,
+        raw: ScimStore,
+        resource_version: String,
+        id: &IdentityCfg,
+        now: u64,
+    ) -> Self {
         // One header value per usable group, sorted by name.
         let mut named: Vec<(&Str, &Group)> = raw
             .groups
@@ -246,7 +294,7 @@ impl StateSnapshot {
             buf.clear();
             buf.push_str(&id.group_prefix);
             buf.push_str(name);
-            if reserved(&buf) {
+            if reserved(&buf) || buf.starts_with(POLICY_PREFIX) {
                 continue;
             }
             let Ok(hv) = HeaderValue::from_bytes(buf.as_bytes()) else {
@@ -256,7 +304,46 @@ impl StateSnapshot {
             headers.push(hv);
             pairs.extend(g.members.iter().map(|m| (&**m, idx)));
         }
+        // Groups the policy adds for members of a SCIM group.
+        let add = |headers: &mut Vec<HeaderValue>, name: &str| {
+            let hv = HeaderValue::from_bytes(name.as_bytes()).ok()?;
+            let idx = headers.iter().position(|h| *h == hv).unwrap_or_else(|| {
+                headers.push(hv);
+                headers.len() - 1
+            });
+            Some(idx as u32)
+        };
+        for (name, g) in &named {
+            for extra in id.policy.defaults.get(&***name).into_iter().flatten() {
+                if let Some(idx) = add(&mut headers, extra) {
+                    pairs.extend(g.members.iter().map(|m| (&**m, idx)));
+                }
+            }
+        }
+        let mut grants = Vec::new();
+        let mut next_expiry: Option<u64> = None;
+        for r in raw.access.requests.iter().filter(|r| r.is_granted(now)) {
+            let Some(role) = id.policy.roles.get(&r.role) else {
+                continue;
+            };
+            if !r.holds(&raw, role) {
+                continue;
+            }
+            let there = id.policy.clusters_of(role);
+            let header = |g: &String| HeaderValue::from_bytes(g.as_bytes()).ok();
+            grants.push(Grant {
+                user_id: r.user_id.as_str().into(),
+                request_id: r.id.clone(),
+                clusters: there
+                    .filter(|n| r.clusters.iter().any(|c| c == n))
+                    .map(Str::from)
+                    .collect(),
+                groups: role.kubernetes_groups.iter().filter_map(header).collect(),
+            });
+            next_expiry = next_expiry.into_iter().chain(r.expires_at).min();
+        }
         pairs.sort_unstable();
+        pairs.dedup();
         let sys = id
             .system_authenticated
             .then(|| HeaderValue::from_static("system:authenticated"));
@@ -319,7 +406,38 @@ impl StateSnapshot {
             by_login,
             raw,
             resource_version,
+            grants,
+            next_expiry,
         }
+    }
+
+    /// The user's grants that count in this cluster.
+    pub fn grants_in<'a>(
+        &'a self,
+        user_id: &'a str,
+        cluster: &'a str,
+    ) -> impl Iterator<Item = &'a Grant> + Clone {
+        self.grants
+            .iter()
+            .filter(move |g| *g.user_id == *user_id && g.clusters.iter().any(|c| **c == *cluster))
+    }
+
+    /// What grants add to the user's own groups in this cluster.
+    pub fn granted_groups(&self, a: &UserAccess, cluster: &str) -> Vec<HeaderValue> {
+        let mut v = Vec::new();
+        for g in self.grants_in(&a.user_id, cluster).flat_map(|g| &g.groups) {
+            if !v.contains(g) && !a.group_headers.contains(g) {
+                v.push(g.clone());
+            }
+        }
+        v
+    }
+
+    /// May the user connect to this cluster at all?
+    pub fn may_enter(&self, user_id: &str, c: &Cluster) -> bool {
+        c.groups.is_empty()
+            || self.raw.in_group(user_id, &c.groups)
+            || self.grants_in(user_id, &c.name).next().is_some()
     }
 
     /// Case-insensitive (ASCII) lookup without allocating for typical names.
@@ -359,6 +477,27 @@ pub fn revoked_users(old: &StateSnapshot, new: &StateSnapshot) -> Vec<Str> {
         .collect()
 }
 
+/// (user, cluster) pairs where a grant ended and took something away. An
+/// overlapping grant that gives the same keeps the sessions alive.
+pub fn ended_grants(old: &StateSnapshot, new: &StateSnapshot) -> Vec<(Str, Str)> {
+    let mut lost = Vec::new();
+    for g in &old.grants {
+        let user = old.raw.users.get(&*g.user_id).map(|u| &u.user_name);
+        let access = user.and_then(|n| new.lookup(n));
+        for c in &g.clusters {
+            let kept = access.is_some_and(|a| {
+                let granted = new.granted_groups(a, c);
+                let has = |h| granted.contains(h) || a.group_headers.contains(h);
+                g.groups.iter().all(has)
+            });
+            if !kept {
+                lost.push((g.user_id.clone(), c.clone()));
+            }
+        }
+    }
+    lost
+}
+
 /// Kubernetes resourceVersions are opaque, but in practice etcd revisions.
 /// Compare numerically when possible to drop stale watch events that race
 /// with our own writes; otherwise treat any difference as newer.
@@ -369,44 +508,74 @@ pub fn rv_is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
-/// One `CancellationToken` per user, shared by every request and stream of
-/// that user (a clone is a reference-count bump). Revoking cancels it and
+/// One `CancellationToken` per user and cluster, shared by every request and
+/// stream there (a clone is a reference-count bump). Revoking cancels it and
 /// removes it, so later sessions get a fresh token.
 #[derive(Default)]
 pub struct SessionTracker {
-    parents: Mutex<HashMap<Str, CancellationToken>>,
+    users: Mutex<HashMap<Str, Vec<(Str, CancellationToken)>>>,
 }
 
 impl SessionTracker {
-    pub fn session_token(&self, user_id: &Str) -> CancellationToken {
-        let mut m = self.parents.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(t) = m.get(&**user_id) {
-            return t.clone();
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Str, Vec<(Str, CancellationToken)>>> {
+        self.users.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn session_token(&self, user_id: &Str, cluster: &Str) -> CancellationToken {
+        let mut m = self.lock();
+        if let Some(v) = m.get_mut(&**user_id) {
+            if let Some((_, t)) = v.iter().find(|(c, _)| c == cluster) {
+                return t.clone();
+            }
+            let t = CancellationToken::new();
+            v.push((cluster.clone(), t.clone()));
+            return t;
         }
         let t = CancellationToken::new();
-        m.insert(user_id.clone(), t.clone());
+        m.insert(user_id.clone(), vec![(cluster.clone(), t.clone())]);
         t
     }
 
     /// Cancel every live session (used when the state can't be read).
     pub fn revoke_all(&self) -> usize {
-        let mut m = self.parents.lock().unwrap_or_else(|p| p.into_inner());
-        let n = m.len();
-        for (_, t) in m.drain() {
-            t.cancel();
-        }
-        n
+        let all: Vec<_> = self.lock().drain().flat_map(|(_, v)| v).collect();
+        all.iter().for_each(|(_, t)| t.cancel());
+        all.len()
     }
 
-    pub fn revoke(&self, user_id: &str) -> bool {
-        let mut m = self.parents.lock().unwrap_or_else(|p| p.into_inner());
-        match m.remove(user_id) {
-            Some(t) => {
+    /// Cancel the sessions `allowed(user id, cluster)` is false for.
+    pub fn keep(&self, allowed: impl Fn(&str, &str) -> bool) {
+        self.lock().retain(|user, v| {
+            v.retain(|(c, t)| {
+                let ok = allowed(user, c);
+                if !ok {
+                    t.cancel();
+                }
+                ok
+            });
+            !v.is_empty()
+        });
+    }
+
+    /// Cancel the user's sessions, in one cluster or everywhere.
+    pub fn revoke(&self, user_id: &str, cluster: Option<&str>) -> bool {
+        let mut m = self.lock();
+        let Some(v) = m.get_mut(user_id) else {
+            return false;
+        };
+        let before = v.len();
+        v.retain(|(c, t)| {
+            let hit = cluster.is_none_or(|x| *x == **c);
+            if hit {
                 t.cancel();
-                true
             }
-            None => false,
+            !hit
+        });
+        let hit = v.len() < before;
+        if v.is_empty() {
+            m.remove(user_id);
         }
+        hit
     }
 }
 
@@ -472,6 +641,7 @@ mod tests {
         let id = IdentityCfg {
             group_prefix: "idp:".into(),
             system_authenticated: true,
+            ..Default::default()
         };
         let s = StateSnapshot::build(store(true, &["system:masters", "dev"]), "1".into(), &id);
         let a = s.lookup("alice@example.com").unwrap();
@@ -591,14 +761,21 @@ mod tests {
     fn tracker_shares_and_revokes() {
         let t = SessionTracker::default();
         let (u1, u2) = (Str::from("u1"), Str::from("u2"));
-        let a = t.session_token(&u1);
-        let b = t.session_token(&u1);
-        let other = t.session_token(&u2);
-        assert!(t.revoke("u1"));
+        let (c, d) = (Str::from("c"), Str::from("d"));
+        let elsewhere = t.session_token(&u1, &d);
+        let a = t.session_token(&u1, &c);
+        let b = t.session_token(&u1, &c);
+        let other = t.session_token(&u2, &c);
+        assert!(t.revoke("u1", Some("c")));
+        assert!(!elsewhere.is_cancelled());
         assert!(a.is_cancelled() && b.is_cancelled());
         assert!(!other.is_cancelled());
         // a fresh session after revocation is not pre-cancelled
-        assert!(!t.session_token(&u1).is_cancelled());
+        let fresh = t.session_token(&u1, &c);
+        assert!(!fresh.is_cancelled());
+        assert!(t.revoke("u1", None));
+        assert!(fresh.is_cancelled() && elsewhere.is_cancelled());
+        assert!(!t.revoke("u1", None));
     }
 
     #[test]

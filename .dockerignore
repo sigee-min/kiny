@@ -7,3 +7,5 @@ deploy
 *.key
 *.crt
 .env*
+web/node_modules
+web/dist

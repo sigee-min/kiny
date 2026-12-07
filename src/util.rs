@@ -16,6 +16,23 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// `2026-01-31T08:05:09Z`
+pub fn rfc3339(unix: u64) -> String {
+    // Days to civil date (Howard Hinnant's algorithm, years from March).
+    let (days, s) = (unix / 86400 + 719_468, unix % 86400);
+    let (era, doe) = (days / 146_097, days % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (
+        doy - (153 * mp + 2) / 5 + 1,
+        if mp < 10 { mp + 3 } else { mp - 9 },
+    );
+    let y = yoe + era * 400 + u64::from(m <= 2);
+    let (h, min, sec) = (s / 3600, s / 60 % 60, s % 60);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}Z")
+}
+
 #[macro_export]
 macro_rules! info {
     ($($arg:tt)*) => { eprintln!("{} INFO  {}", $crate::util::unix_now(), format_args!($($arg)*)) };
@@ -135,6 +152,25 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// application/x-www-form-urlencoded, also valid as a query string.
+pub fn form(params: &[(&str, &str)]) -> String {
+    let pair = |(k, v): &(&str, &str)| format!("{}={}", url_encode(k), url_encode(v));
+    params.iter().map(pair).collect::<Vec<_>>().join("&")
+}
+
 pub fn query_params(q: Option<&str>) -> Vec<(String, String)> {
     q.unwrap_or("")
         .split('&')
@@ -165,6 +201,24 @@ mod tests {
         );
         assert_eq!(percent_decode("a+b%"), "a b%");
         assert_eq!(percent_decode("%4"), "%4");
+        let odd = "a b&c=d/é+%";
+        assert_eq!(
+            query_params(Some(&form(&[(odd, odd)]))),
+            [(odd.into(), odd.into())]
+        );
+    }
+
+    #[test]
+    fn timestamps() {
+        for (t, s) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_399, "2000-02-28T23:59:59Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (1_709_251_200, "2024-03-01T00:00:00Z"),
+            (1_798_761_599, "2026-12-31T23:59:59Z"),
+        ] {
+            assert_eq!(rfc3339(t), s);
+        }
     }
 
     #[test]

@@ -27,6 +27,13 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: web
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
@@ -45,3 +52,27 @@ jobs:
           push: false
           cache-from: type=gha,scope=ci-amd64
           cache-to: type=gha,mode=max,scope=ci-amd64
+
+  e2e:
+    name: end-to-end on kind
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: web
+      # kind, kubectl and Docker are part of the runner image.
+      - run: tests/e2e/run.sh
+      - name: Pod logs
+        if: failure()
+        run: |
+          export KUBECONFIG=target/e2e/kubeconfig
+          kubectl -n kube-system get pods -o wide
+          kubectl -n kube-system logs -l app=kiny -c proxy --tail=200 --prefix

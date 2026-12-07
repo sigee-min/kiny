@@ -55,11 +55,11 @@ subjects:
     name: kiny
     namespace: kube-system
 ---
+# kiny's state. Deliberately without data: applying this file again must not
+# touch what kiny has stored in it.
 apiVersion: v1
 kind: Secret
 metadata:
   name: kiny-state
   namespace: kube-system
 type: Opaque
-stringData:
-  state.json: '{"users":{},"groups":{}}'

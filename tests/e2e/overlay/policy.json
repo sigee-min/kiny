@@ -1,0 +1,39 @@
+{
+  "clusters": [
+    {
+      "name": "main",
+      "description": "The cluster kiny runs in"
+    },
+    {
+      "name": "edge",
+      "server": "https://kiny-e2e-member-control-plane:6443",
+      "description": "A cluster without kiny",
+      "groups": ["sre"]
+    }
+  ],
+  "defaults": {
+    "developers": ["kiny:view"],
+    "sre": ["kiny:view", "kiny:edit"]
+  },
+  "roles": {
+    "edit": {
+      "description": "Change workloads",
+      "kubernetes_groups": ["kiny:edit"],
+      "requesters": ["developers"],
+      "recipients": ["security"],
+      "approvers": ["sre"],
+      "transferable": true,
+      "max_duration": "8h"
+    },
+    "cluster-admin": {
+      "description": "Full control, for incidents",
+      "kubernetes_groups": ["kiny:cluster-admin"],
+      "requesters": ["sre"],
+      "clusters": ["main"],
+      "approvers": ["sre"],
+      "max_duration": "1h"
+    }
+  },
+  "auditors": ["security"],
+  "admins": ["platform-admins"]
+}
