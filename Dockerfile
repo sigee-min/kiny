@@ -2,7 +2,7 @@
 # Static musl build (ring only: no OpenSSL, no cmake) -> FROM scratch.
 # Builds natively for the build platform (CI uses native amd64/arm64 runners).
 # The dashboard.
-FROM node:22-alpine AS web
+FROM node:25-alpine AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
